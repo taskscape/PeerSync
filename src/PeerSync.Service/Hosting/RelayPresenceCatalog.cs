@@ -8,16 +8,23 @@ internal sealed class RelayPresenceCatalog
     private static readonly TimeSpan Lifetime = TimeSpan.FromMinutes(15);
     private readonly ConcurrentDictionary<(string Server, string Peer, string Folder), DateTimeOffset> entries = new();
 
-    internal void Update(Uri server, ReadOnlySpan<byte> folderId, IReadOnlySet<string> peers,
+    internal HashSet<string> Update(Uri server, ReadOnlySpan<byte> folderId, IReadOnlySet<string> peers,
         bool enabled, DateTimeOffset now)
     {
         string serverKey = server.AbsoluteUri;
         string folderKey = Convert.ToHexString(folderId);
+        var added = new HashSet<string>(StringComparer.Ordinal);
         foreach (string peer in peers)
-            if (enabled) entries[(serverKey, peer, folderKey)] = now;
+        {
+            if (!enabled) continue;
+            var key = (serverKey, peer, folderKey);
+            if (!entries.TryGetValue(key, out var previous) || now - previous >= Lifetime) added.Add(peer);
+            entries[key] = now;
+        }
         foreach (var entry in entries.Keys.Where(item => item.Server == serverKey
             && item.Folder == folderKey && (!enabled || !peers.Contains(item.Peer))))
             entries.TryRemove(entry, out _);
+        return added;
     }
 
     internal bool TryGetFolder(Uri server, string peer, Func<string, bool> locallyAllowed,

@@ -65,13 +65,28 @@ public sealed class RescanScheduler
         var requests = Channel.CreateBounded<bool>(new BoundedChannelOptions(1)
         { FullMode = BoundedChannelFullMode.Wait, SingleReader = true, SingleWriter = false, AllowSynchronousContinuations = false });
         requests.Writer.TryWrite(true);
+        using var retryTimer = clock.CreateTimer(_ => requests.Writer.TryWrite(true), null,
+            Timeout.InfiniteTimeSpan, Timeout.InfiniteTimeSpan);
+        void SetRetry(TimeSpan due)
+        {
+            if (due == TimeSpan.Zero) requests.Writer.TryWrite(true);
+            // Round positive delays up so a sub-millisecond remainder cannot
+            // schedule a busy loop immediately before the retry is due.
+            retryTimer.Change(due > TimeSpan.Zero ? TimeSpan.FromMilliseconds(Math.Ceiling(due.TotalMilliseconds))
+                : Timeout.InfiniteTimeSpan, Timeout.InfiniteTimeSpan);
+        }
+        if (folder.Coordinator is not null) folder.Coordinator.RetryScheduled += SetRetry;
         // Subscribe before the startup scan so changes in that walk have notifications.
         var tasks = new List<Task>();
         if (folder.WatchChanges) tasks.Add(Guarded(() => WatchLoop(), stopped));
         tasks.Add(Guarded(() => PeriodicLoop(), stopped));
         tasks.Add(Guarded(() => ScanLoop(), stopped));
         try { await Task.WhenAll(tasks).ConfigureAwait(false); }
-        finally { requests.Writer.TryComplete(); }
+        finally
+        {
+            if (folder.Coordinator is not null) folder.Coordinator.RetryScheduled -= SetRetry;
+            requests.Writer.TryComplete();
+        }
 
         async Task ScanLoop()
         {
@@ -81,7 +96,6 @@ public sealed class RescanScheduler
                 ScanResult? result = null;
                 PullPassResult? pass = null;
                 string? errorCode = null;
-                bool more = false;
                 // A coordinator takes the global scan budget inside its own
                 // scan path; holding it here would deadlock that nested pass.
                 IDisposable? scanLease = folder.Coordinator is null
@@ -99,7 +113,6 @@ public sealed class RescanScheduler
                     else
                     {
                         pass = await folder.Coordinator.RunPassAsync(stopped.Token).ConfigureAwait(false);
-                        more = pass.MoreWork;
                         journal?.TryWrite(new("scheduler.pass_complete", "rescan") { SessionId = session,
                             Level = DiagnosticLevel.Debug, ItemsVisited = pass.ScannedEntries,
                             ItemsChanged = pass.Applied, ItemsDeferred = pass.ScanProblems + pass.Deferred + pass.Failed });
@@ -128,7 +141,7 @@ public sealed class RescanScheduler
                 int retry = errorCode is null ? 0 : BackoffSeconds(attempt);
                 if (errorCode is not null) attempt = Math.Min(attempt + 1, 6);
                 outcomes.Writer.TryWrite(new(folder.Scanner, result, errorCode, retry) { Pass = pass });
-                if (result?.RequiresFollowupScan == true || more) requests.Writer.TryWrite(true);
+                if (result?.RequiresFollowupScan == true) requests.Writer.TryWrite(true);
                 if (retry == 0) continue;
                 journal?.TryWrite(new("scheduler.retry", "rescan")
                 { SessionId = session, Level = DiagnosticLevel.Debug, ErrorCode = errorCode, RetryInMilliseconds = retry * 1000 });

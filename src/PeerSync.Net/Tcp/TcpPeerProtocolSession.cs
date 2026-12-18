@@ -1,5 +1,6 @@
 using System.Collections.Concurrent;
 using System.Net;
+using System.Net.Sockets;
 using System.Security.Authentication;
 using System.Security.Cryptography;
 using System.Threading.Channels;
@@ -31,6 +32,11 @@ public sealed class TcpPeerProtocolSession : IAsyncDisposable
     private readonly CancellationTokenSource lifetime = new();
     private readonly SemaphoreSlim requestSlots = new(MaximumOutstandingRequests, MaximumOutstandingRequests);
     private readonly SemaphoreSlim blockSlots;
+    // Control batches have no request ID. Keep one ordered batch per direction.
+    private readonly OrderedBlockChannel controlBlocks;
+    private readonly SemaphoreSlim inboundControlBatch = new(1, 1);
+    private int useControl;
+    private bool SupportsControlBlocks => (remoteHello.Capabilities & PeerHandshake.TcpControlBlocks) != 0;
     private readonly ConcurrentDictionary<ulong, PendingRequest> pending = new();
     private readonly ConcurrentDictionary<ulong, byte> abandoned = new();
     private readonly ConcurrentDictionary<int, Task> inbound = new();
@@ -57,6 +63,7 @@ public sealed class TcpPeerProtocolSession : IAsyncDisposable
         this.folders = folders;
         this.initiator = initiator;
         blockSlots = new SemaphoreSlim(options.MaximumConcurrentBlockRequests, options.MaximumConcurrentBlockRequests);
+        controlBlocks = new(control, options.RequestTimeout, DisposeAsync, lifetime.Token);
     }
 
     public PeerAuthenticationContext Authentication => authentication;
@@ -65,6 +72,7 @@ public sealed class TcpPeerProtocolSession : IAsyncDisposable
     public Guid SessionId => authentication.SessionId;
     public bool IsInitiator => initiator;
     public Task Closed => disposedCompletion.Task;
+    internal bool IsLan { get; private init; }
     public IPEndPoint RemoteEndPoint => connection.RemoteEndPoint;
     public Hello RemoteHello => remoteHello.Clone();
     public IReadOnlyList<AuthenticatedFolder> AuthenticatedFolders => folders.AsReadOnly();
@@ -84,13 +92,17 @@ public sealed class TcpPeerProtocolSession : IAsyncDisposable
             var handshake = await PeerHandshake.AuthenticateAsync(control, options.HandshakeOptions,
                 connection.LocalDeviceId, connection.RemoteDeviceId, timeout.Token).ConfigureAwait(false);
             folders = handshake.Folders;
+            bool lan = LocalNetwork.Contains(connection.RemoteEndPoint.Address);
             foreach (AuthenticatedFolder folder in folders)
+            {
+                folder.Handler.SetLanRoute(lan);
                 _ = await folder.Handler.ExchangeHelloAsync(handshake.RemoteHello, timeout.Token).ConfigureAwait(false);
+            }
 
             var result = new TcpPeerProtocolSession(connection, options, control, handshake.Authentication,
-                handshake.RemoteHello, folders, initiator);
+                handshake.RemoteHello, folders, initiator) { IsLan = lan };
             foreach (AuthenticatedFolder folder in folders)
-                folder.AttachTransport(new TcpFolderTransport(result, folder, options.RequestTimeout));
+                folder.AttachTransport(new TcpFolderTransport(result, folder));
             result.controlLoop = result.ControlLoopAsync();
             result.dataAcceptLoop = result.AcceptDataLoopAsync();
             options.Diagnostics?.TryWrite(new("transport.authenticated", "tcp_session")
@@ -207,12 +219,19 @@ public sealed class TcpPeerProtocolSession : IAsyncDisposable
                     Log("transport.index_push_received", "tcp_index_push", items: checked((long)notification.HighestSeq));
                     continue;
                 }
-                if (message is IndexSummary { Request: true } or IndexRequest)
+                if (message is BlockResponse block && SupportsControlBlocks)
+                {
+                    controlBlocks.Receive(block);
+                    continue;
+                }
+                if (message is IndexSummary { Request: true } or IndexRequest || message is BlockRequestBatch && SupportsControlBlocks)
                 {
                     if (inbound.Count >= MaximumOutstandingRequests)
                         throw new InvalidDataException("Peer exceeded the concurrent TCP folder request limit.");
                     int id = Interlocked.Increment(ref inboundId);
-                    Task task = HandleFolderRequestAsync(message, lifetime.Token);
+                    Task task = message is BlockRequestBatch batch
+                        ? ServeControlBatchAsync(batch, lifetime.Token)
+                        : HandleFolderRequestAsync(message, lifetime.Token);
                     inbound.TryAdd(id, task);
                     _ = task.ContinueWith(completed =>
                     {
@@ -349,43 +368,80 @@ public sealed class TcpPeerProtocolSession : IAsyncDisposable
 
     private async Task ServeBlockLaneAsync(TcpDataConnection data, CancellationToken cancellationToken)
     {
-        await using (data.ConfigureAwait(false))
-        await using (var frames = new PeerFrameStream(data.Stream))
+        try
         {
+            await using var lane = data.ConfigureAwait(false);
+            await using var frames = new PeerFrameStream(data.Stream);
             ProtocolFrame? frame = await frames.ReadAsync(cancellationToken).ConfigureAwait(false);
             if (frame is null) return;
             if (WireMessageCodec.Decode(frame.Value) is not BlockRequestBatch request)
                 throw new ProtocolException(ProtocolError.UnknownMessageType);
-            AuthenticatedFolder? folder = FindFolder(request.FolderId.Span);
-            if (folder is null)
+            await ServeBatchAsync(frames, request, cancellationToken).ConfigureAwait(false);
+        }
+        catch (Exception error) when (error is IOException or SocketException
+            && !ProtocolViolationStrike.TryGetFailure(error, out _))
+        {
+            // Canceling a dedicated read closes just that socket. Framing,
+            // validation and authentication failures still fail the session.
+            Log("transport.block_stream_aborted", "tcp_block", errorCode: SafeError(error));
+        }
+    }
+
+    private async Task ServeControlBatchAsync(BlockRequestBatch request, CancellationToken token)
+    {
+        await inboundControlBatch.WaitAsync(token).ConfigureAwait(false);
+        try { await ServeBatchAsync(control, request, token).ConfigureAwait(false); }
+        finally { inboundControlBatch.Release(); }
+    }
+
+    private async Task ServeBatchAsync(PeerFrameStream frames, BlockRequestBatch request, CancellationToken cancellationToken)
+    {
+        AuthenticatedFolder? folder = FindFolder(request.FolderId.Span);
+        if (folder is null)
+        {
+            options.AddStrike?.Invoke(RemoteDeviceId, MessageFailure.FolderNotAuthorized);
+            throw new AuthenticationException("TCP block lane targets an unauthorized folder.");
+        }
+        MessageValidator.Validate(request, folder.Keys);
+        Log("transport.block_stream_accepted", "tcp_block", items: request.Requests.Count);
+        foreach (BlockRequest item in request.Requests)
+        {
+            var response = new BlockResponse { ChunkHash = item.ChunkHash };
+            try
             {
-                options.AddStrike?.Invoke(RemoteDeviceId, MessageFailure.FolderNotAuthorized);
-                throw new AuthenticationException("TCP block lane targets an unauthorized folder.");
+                ReadOnlyMemory<byte> block = await BlockTransfer.ReadSourceAsync(folder.Handler, item, frames,
+                    remoteHello.Capabilities, cancellationToken).ConfigureAwait(false);
+                byte[] frozen = block.ToArray();
+                if (frozen.Length != item.Length || !CryptographicOperations.FixedTimeEquals(Blake3.Hasher.Hash(frozen).AsSpan(), item.ChunkHash.Span))
+                    throw new InvalidDataException("TCP block handler returned invalid bytes.");
+                response.Data = ByteString.CopyFrom(frozen);
             }
-            MessageValidator.Validate(request, folder.Keys);
-            Log("transport.block_stream_accepted", "tcp_block", items: request.Requests.Count);
-            foreach (BlockRequest item in request.Requests)
+            catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested) { throw; }
+            catch (Exception error)
             {
-                var response = new BlockResponse { ChunkHash = item.ChunkHash };
-                try
-                {
-                    ReadOnlyMemory<byte> block = await folder.Handler.ReadBlockAsync(item.ChunkHash.Memory,
-                        checked((int)item.Length), cancellationToken).ConfigureAwait(false);
-                    byte[] frozen = block.ToArray();
-                    if (frozen.Length != item.Length || !CryptographicOperations.FixedTimeEquals(Blake3.Hasher.Hash(frozen).AsSpan(), item.ChunkHash.Span))
-                        throw new InvalidDataException("TCP block handler returned invalid bytes.");
-                    response.Data = ByteString.CopyFrom(frozen);
-                }
-                catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested) { throw; }
-                catch (Exception error)
-                {
-                    response.ErrorCode = QuicFolderTransport.MapBlockError(error);
-                    Log("transport.block_request_unavailable", "tcp_block", DiagnosticLevel.Warning,
-                        errorCode: response.ErrorCode.ToString());
-                }
-                MessageValidator.Validate(response);
-                await frames.WriteAsync(response, cancellationToken).ConfigureAwait(false);
+                response.ErrorCode = QuicFolderTransport.MapBlockError(error);
+                Log("transport.block_request_unavailable", "tcp_block", DiagnosticLevel.Warning,
+                    errorCode: response.ErrorCode.ToString());
             }
+            MessageValidator.Validate(response);
+            await frames.WriteAsync(response, cancellationToken).ConfigureAwait(false);
+        }
+    }
+
+    private async ValueTask<TcpDataConnection?> OpenLaneAsync(CancellationToken token)
+    {
+        if (Volatile.Read(ref useControl) != 0) return null;
+        using var connect = CancellationTokenSource.CreateLinkedTokenSource(token);
+        if (SupportsControlBlocks) connect.CancelAfter(options.RequestTimeout);
+        try { return await connection.OpenDataConnectionAsync(RemoteEndPoint, connect.Token).ConfigureAwait(false); }
+        catch (Exception error) when (SupportsControlBlocks && !token.IsCancellationRequested
+            && error is SocketException or IOException or OperationCanceledException or InvalidOperationException)
+        {
+            // The reverse direction may have no inbound NAT mapping. The
+            // existing session already authenticated both peers and folders.
+            Volatile.Write(ref useControl, 1);
+            Log("transport.tcp_control_fallback", "tcp_block", errorCode: SafeError(error));
+            return null;
         }
     }
 
@@ -396,12 +452,12 @@ public sealed class TcpPeerProtocolSession : IAsyncDisposable
         if (requests.Count is < 1 or > MessageValidator.MaximumBlockRequests)
             throw new ArgumentOutOfRangeException(nameof(requests));
         using var linked = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, lifetime.Token);
-        linked.CancelAfter(options.RequestTimeout);
-        await blockSlots.WaitAsync(linked.Token).ConfigureAwait(false);
+        if (!await blockSlots.WaitAsync(options.RequestTimeout, linked.Token).ConfigureAwait(false))
+            throw new TimeoutException("Timed out waiting for a TCP block slot.");
         try
         {
-            await using TcpDataConnection data = await connection.OpenDataConnectionAsync(RemoteEndPoint, linked.Token).ConfigureAwait(false);
-            await using var frames = new PeerFrameStream(data.Stream);
+            await using TcpDataConnection? data = await OpenLaneAsync(linked.Token).ConfigureAwait(false);
+            await using var frames = data is null ? null : new PeerFrameStream(data.Stream);
             var request = new BlockRequestBatch { FolderId = ByteString.CopyFrom(folder.FolderId) };
             foreach (PeerBlockRequest item in requests)
             {
@@ -410,25 +466,14 @@ public sealed class TcpPeerProtocolSession : IAsyncDisposable
                 request.Requests.Add(new BlockRequest { ChunkHash = ByteString.CopyFrom(item.ChunkHash.Span), Length = (uint)item.Length });
             }
             MessageValidator.Validate(request, folder.Keys);
-            await frames.WriteAsync(request, linked.Token).ConfigureAwait(false);
-            var results = new PeerBlockResult[requests.Count];
-            for (int index = 0; index < requests.Count; index++)
+            PeerBlockResult[] results;
+            if (frames is null)
+                results = await controlBlocks.SendAsync(request, cancellationToken).ConfigureAwait(false);
+            else
             {
-                ProtocolFrame? frame = await frames.ReadAsync(linked.Token).ConfigureAwait(false);
-                if (frame is null || WireMessageCodec.Decode(frame.Value) is not BlockResponse response)
-                    throw new EndOfStreamException("TCP peer closed a block batch before completing it.");
-                MessageValidator.Validate(response);
-                if (!CryptographicOperations.FixedTimeEquals(response.ChunkHash.Span, requests[index].ChunkHash.Span))
-                    throw new InvalidDataException("TCP peer returned a block response out of request order.");
-                if (response.PayloadCase == BlockResponse.PayloadOneofCase.ErrorCode)
-                    results[index] = new(ReadOnlyMemory<byte>.Empty, response.ErrorCode);
-                else
-                {
-                    if (response.Data.Length != requests[index].Length
-                        || !CryptographicOperations.FixedTimeEquals(Blake3.Hasher.Hash(response.Data.Span).AsSpan(), requests[index].ChunkHash.Span))
-                        throw new InvalidDataException("TCP peer returned invalid block bytes.");
-                    results[index] = new(response.Data.Memory, null);
-                }
+                linked.CancelAfter(options.RequestTimeout);
+                await frames.WriteAsync(request, linked.Token).ConfigureAwait(false);
+                results = await BlockTransfer.ReadBatchAsync(request, frames, null, linked, options.RequestTimeout).ConfigureAwait(false);
             }
             Log("transport.request_complete", "tcp_block", bytes: results.Where(item => item.ErrorCode is null).Sum(item => item.Data.Length),
                 items: results.Length);
@@ -518,9 +563,13 @@ public sealed class TcpPeerProtocolSession : IAsyncDisposable
             try { await folder.Handler.DisposeAsync().ConfigureAwait(false); }
             catch (Exception error) { (failures ??= []).Add(error); }
         }
+        // A canceled control caller releases its block slot before the drain finishes.
+        for (int i = 0; i < options.MaximumConcurrentBlockRequests; i++)
+            await blockSlots.WaitAsync().ConfigureAwait(false);
+        await controlBlocks.DisposeAsync().ConfigureAwait(false);
         try { await control.DisposeAsync().ConfigureAwait(false); }
         catch (Exception error) { (failures ??= []).Add(error); }
-        requestSlots.Dispose(); blockSlots.Dispose(); lifetime.Dispose();
+        requestSlots.Dispose(); blockSlots.Dispose(); inboundControlBatch.Dispose(); lifetime.Dispose();
         options.Diagnostics?.TryWrite(new("transport.disconnected", "tcp_session")
             { SessionId = SessionId, Transport = DiagnosticTransport.Tcp, RemoteAddress = RemoteEndPoint.Address });
         if (failures is { Count: > 0 }) disposedCompletion.TrySetException(new AggregateException(failures));

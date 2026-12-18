@@ -92,10 +92,10 @@ public sealed class ClockStatusRenderTests : IDisposable
             using var leftJournal = new DiagnosticJournal(Path.Combine(root, "left-logs"), "clock_ui_test", debugEnabled: true);
             using var rightJournal = new DiagnosticJournal(Path.Combine(root, "right-logs"), "clock_ui_test", debugEnabled: true);
             await using var leftHost = await InstalledFolderHost.StartForTestWithNetworkAsync(leftState, leftId, actorSid,
-                leftCertificate, new DeviceSettings { ListenPort = leftPort, LanDiscovery = false }, leftStatus,
+                leftCertificate, new DeviceSettings { ListenPort = leftPort, LanDiscovery = false, UsePortMapping = false, RendezvousServers = [] }, leftStatus,
                 leftJournal, cancellationToken: timeout.Token);
             await using var rightHost = await InstalledFolderHost.StartForTestWithNetworkAsync(rightState, rightId, actorSid,
-                rightCertificate, new DeviceSettings { ListenPort = rightPort, LanDiscovery = false }, rightStatus,
+                rightCertificate, new DeviceSettings { ListenPort = rightPort, LanDiscovery = false, UsePortMapping = false, RendezvousServers = [] }, rightStatus,
                 rightJournal, timeProvider: rightClock, cancellationToken: timeout.Token);
 
             string pipe = "PeerSync.Control.InstalledClockUi-" + Guid.NewGuid().ToString("N");

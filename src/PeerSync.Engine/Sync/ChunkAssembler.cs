@@ -13,7 +13,8 @@ internal readonly record struct AssemblyResult(long TemporaryBytes, long LocalBy
 
 /// <summary>Assembles only a caller-owned temporary stream. Never installs a target or commits its index.
 /// The host owns the tree/index/journal and serializes use of the destination.</summary>
-internal sealed class ChunkAssembler(SafeFileTree tree, FolderIndex index, DiagnosticJournal? journal = null)
+internal sealed class ChunkAssembler(SafeFileTree tree, FolderIndex index, DiagnosticJournal? journal = null,
+    TransferPolicy? policy = null)
 {
     private const int MaximumAssemblyWindowBytes = TransferScheduler.MaximumWindowBytes;
 
@@ -129,6 +130,7 @@ internal sealed class ChunkAssembler(SafeFileTree tree, FolderIndex index, Diagn
                     }
                     if (!item.Reused)
                     {
+                        policy?.RequireDownload(item.Length);
                         destination.Position = item.Offset;
                         await destination.WriteAsync(item.Bytes, cancellationToken).ConfigureAwait(false);
                     }
@@ -150,6 +152,7 @@ internal sealed class ChunkAssembler(SafeFileTree tree, FolderIndex index, Diagn
                 ElapsedMilliseconds = stopwatch.ElapsedMilliseconds });
             return new(temporaryBytes, localBytes, remoteBytes, verified);
         }
+        catch (TransferPausedException) { throw; }
         catch (Exception error)
         {
             journal?.TryWrite(new("assembly.failed", "assembly") { SessionId = session, Bytes = offset, ItemsHashed = verified,

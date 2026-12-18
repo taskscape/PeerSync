@@ -272,6 +272,40 @@ public sealed class ControlStatusPipeTests : IDisposable
         recovered.FolderId.ShouldBe(Convert.ToHexString(originalId));
     }
 
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task OneScanFailureDoesNotSkipOtherFoldersAfterResumeOrNetworkChange(bool resume)
+    {
+        using var identity = WindowsIdentity.GetCurrent();
+        string actor = identity.User!.Value;
+        string a = Directory.CreateDirectory(Path.Combine(fixture, "a")).FullName;
+        string b = Directory.CreateDirectory(Path.Combine(fixture, "b")).FullName;
+        var runtime = new ControlStatusRuntime();
+        using var journal = new DiagnosticJournal(Path.Combine(fixture, "logs"), "test");
+        await using var host = await InstalledFolderHost.StartForTestAsync(Path.Combine(fixture, "state.db"),
+            Device(10), actor, runtime, journal, Token);
+        await host.AddFolderAsync(FolderKeys.CreateNew(), a, actor, Token);
+        await host.AddFolderAsync(FolderKeys.CreateNew(), b, actor, Token);
+        var first = host.ResolveFolder(a);
+        var second = host.ResolveFolder(b);
+        await first.Transport.RunPassAsync(Token);
+        await second.Transport.RunPassAsync(Token);
+        first.Scanner.Checkpoint = point =>
+        {
+            if (point == "before-scan-commit") throw new IOException("injected");
+        };
+        var failed = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var completed = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        journal.EntryWritten += (entry, _) =>
+        {
+            if (entry.Event == "service.resume_scan_failed") failed.TrySetResult();
+            if (entry.Event == "service.resume_scan_complete") completed.TrySetResult();
+        };
+        if (resume) runtime.NotifyResumed(); else runtime.NotifyNetworkChanged();
+        await Task.WhenAll(failed.Task, completed.Task).WaitAsync(TimeSpan.FromSeconds(10), Token);
+    }
+
     [Fact]
     public async Task PauseResumeTimedPauseAndRemovePreserveUserFiles()
     {

@@ -34,12 +34,19 @@ public sealed class RefinedDashboardTests
         using var fixture = new Fixture(); var window = fixture.Window; var model = fixture.Model;
         await Ready(window);
         VisibleText(window).ShouldContain("Your folders, at a glance");
-        VisibleText(window).ShouldContain("Waiting for a device");
-        VisibleText(window).ShouldNotContain("Up to date");
         Id<Button>(window, "AddFolder").IsVisible.ShouldBeTrue();
         Id<Button>(window, "JoinFolder").IsVisible.ShouldBeTrue();
         var list = Id<ListBox>(window, "FoldersList");
         list.Items.Count.ShouldBe(4);
+        // The waiting folder can be outside the virtualized viewport on a small display.
+        var waiting = model.Folders.Single(folder => folder.Id == "C");
+        list.ScrollIntoView(waiting);
+        await Ready(window);
+        VisibleText((ListBoxItem)list.ItemContainerGenerator.ContainerFromItem(waiting)).ShouldContain("Waiting for a device");
+        VisibleText(window).ShouldNotContain("Up to date");
+        list.ScrollIntoView(list.Items[0]);
+        await Ready(window);
+        VisibleText(window).ShouldNotContain("Up to date");
         var firstRow = (ListBoxItem)list.ItemContainerGenerator.ContainerFromIndex(0);
         var actions = Id<Button>(firstRow, "FolderActions");
         Click(actions);

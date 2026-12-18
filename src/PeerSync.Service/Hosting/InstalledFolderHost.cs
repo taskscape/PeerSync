@@ -13,6 +13,7 @@ using PeerSync.Net.Connections;
 using PeerSync.Net.Discovery;
 using PeerSync.Net.Quic;
 using PeerSync.Net.Security;
+using PeerSync.Protocol.Validation;
 using PeerSync.Service.Control;
 using PeerSync.Storage.FolderDb;
 using PeerSync.Storage.StateDb;
@@ -115,6 +116,8 @@ internal sealed class InstalledFolderHost : IAsyncDisposable
         catch { certificate.Dispose(); throw; }
     }
 
+    internal PeerNetworkRuntime? NetworkForTest => network;
+
     internal ValueTask ConnectToPeerForTestAsync(IPEndPoint endpoint, CancellationToken cancellationToken = default)
         => network?.ConnectToPeerForTestAsync(endpoint, cancellationToken)
             ?? ValueTask.FromException(new InvalidOperationException("Peer network is not running."));
@@ -153,6 +156,15 @@ internal sealed class InstalledFolderHost : IAsyncDisposable
             {
                 cancellationToken.ThrowIfCancellationRequested();
                 if (descriptor.Paused) continue;
+                if (folders.Count >= MessageValidator.MaximumAnnouncedFolders)
+                {
+                    // Preserve existing registrations. The user can pause another
+                    // folder and explicitly resume this one without losing its index.
+                    diagnostics?.TryWrite(new("service.folder_capacity_reached", "folder_host")
+                    { Level = DiagnosticLevel.Warning, FolderFingerprint = DiagnosticFingerprint.FromId(descriptor.Id),
+                        ErrorCode = "active_folder_limit", ItemsSkipped = 1 });
+                    continue;
+                }
                 FolderIndex? index = null;
                 FolderKeys? keys = null;
                 Scanner? scanner = null;
@@ -170,7 +182,8 @@ internal sealed class InstalledFolderHost : IAsyncDisposable
                     var ignore = new IgnoreMatcher(descriptor.Settings.IgnoreRules);
                     transport = new TransportFolder(descriptor.Path, index, keys, ownDevice, descriptor.Settings,
                         timeProvider: timeProvider, journal: diagnostics, uploadThrottle: uploadThrottle,
-                        downloadThrottle: downloadThrottle, ignore: ignore);
+                        downloadThrottle: downloadThrottle, ignore: ignore)
+                    { Policy = TransferPolicy.ForFolder(deviceSettings, descriptor.Path, diagnostics) };
                     scanner = transport.Scanner;
                     await transport.RecoverBeforeExternalScanAsync(cancellationToken).ConfigureAwait(false);
                     registration = status.RegisterFolder(transport, scanner);
@@ -236,6 +249,11 @@ internal sealed class InstalledFolderHost : IAsyncDisposable
 
     internal IReadOnlyList<FolderDescriptor> ListFolders() => state.ListFolders().ToArray();
 
+    internal FolderRuntime? FindRuntime(byte[] id)
+    {
+        lock (folderGate) return folders.FirstOrDefault(folder => folder.Id.Span.SequenceEqual(id));
+    }
+
     private FolderDescriptor FindDescriptor(string selector)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(selector);
@@ -274,7 +292,8 @@ internal sealed class InstalledFolderHost : IAsyncDisposable
         if (descriptor.Paused) return descriptor;
         await state.UpdateFolderAsync(descriptor.Id, descriptor.Settings, true, requestingActorSid,
             cancellationToken).ConfigureAwait(false);
-        FolderRuntime folder = ResolveFolder(Convert.ToHexString(descriptor.Id));
+        FolderRuntime? folder = FindRuntime(descriptor.Id);
+        if (folder is null) return descriptor with { Paused = true };
         lock (folderGate) folders.Remove(folder);
         try
         {
@@ -311,14 +330,17 @@ internal sealed class InstalledFolderHost : IAsyncDisposable
     private async Task<FolderDescriptor> ResumeFolderCoreAsync(FolderDescriptor descriptor,
         string requestingActorSid, CancellationToken cancellationToken)
     {
-        if (!descriptor.Paused) return descriptor;
+        if (!descriptor.Paused && FindRuntime(descriptor.Id) is not null) return descriptor;
+        RequireAvailableSlot(descriptor.Paused ? state.ListFolders().Count(item => !item.Paused) : 0);
         FolderRuntime? folder = null;
         bool attached = false;
         try
         {
+            EnsureFolderMarker(descriptor.Path, descriptor.Id);
             folder = await OpenFolderRuntimeAsync(descriptor, null, cancellationToken).ConfigureAwait(false);
-            await state.UpdateFolderAsync(descriptor.Id, descriptor.Settings, false, requestingActorSid,
-                cancellationToken).ConfigureAwait(false);
+            if (descriptor.Paused)
+                await state.UpdateFolderAsync(descriptor.Id, descriptor.Settings, false, requestingActorSid,
+                    cancellationToken).ConfigureAwait(false);
             lock (folderGate) folders.Add(folder);
             attached = true;
             StartFolderScheduler(folder);
@@ -329,7 +351,7 @@ internal sealed class InstalledFolderHost : IAsyncDisposable
                     diagnostics, cancellationToken, timeProvider).ConfigureAwait(false);
                 _ = ObserveComponentAsync(network.Completion, "service.peer_accept_failed");
             }
-            else network?.NotifyFolderMembershipExpanded();
+            else if (network is not null) await network.NotifyFolderMembershipExpandedAsync().ConfigureAwait(false);
             diagnostics?.TryWrite(new("service.folder_resumed", "folder_host") { ItemsChanged = 1 });
             folder = null;
             return descriptor with { Paused = false };
@@ -342,7 +364,7 @@ internal sealed class InstalledFolderHost : IAsyncDisposable
                 await StopFolderSchedulerAsync(folder).ConfigureAwait(false);
                 await folder.DisposeAsync().ConfigureAwait(false);
                 var current = FindDescriptor(Convert.ToHexString(descriptor.Id));
-                if (!current.Paused)
+                if (descriptor.Paused && !current.Paused)
                     await state.UpdateFolderAsync(current.Id, current.Settings, true, requestingActorSid,
                         CancellationToken.None).ConfigureAwait(false);
             }
@@ -504,7 +526,7 @@ internal sealed class InstalledFolderHost : IAsyncDisposable
         try
         {
             FolderDescriptor descriptor = FindDescriptor(selector);
-            FolderRuntime? folder = descriptor.Paused ? null : ResolveFolder(selector);
+            FolderRuntime? folder = descriptor.Paused ? null : FindRuntime(descriptor.Id);
             FolderSettings prior = folder?.Settings ?? descriptor.Settings;
             bool replaceEngine = folder is not null && !string.Equals(
                 (prior with { PredefinedHosts = updated.PredefinedHosts }).ToJson(), updated.ToJson(),
@@ -622,7 +644,7 @@ internal sealed class InstalledFolderHost : IAsyncDisposable
         string value = selector.Trim();
         FolderRuntime? byId;
         lock (folderGate)
-            byId = folders.FirstOrDefault(folder => string.Equals(Convert.ToHexString(folder.Keys.FolderId()), value,
+            byId = folders.FirstOrDefault(folder => string.Equals(Convert.ToHexString(folder.Id.Span), value,
                 StringComparison.OrdinalIgnoreCase));
         if (byId is not null) return byId;
         string fullPath;
@@ -656,8 +678,10 @@ internal sealed class InstalledFolderHost : IAsyncDisposable
         bool markerCreated = false;
         try
         {
-            if (state.ListFolders().Any(item => string.Equals(item.Path, root, StringComparison.OrdinalIgnoreCase)))
+            var registered = state.ListFolders();
+            if (registered.Any(item => string.Equals(item.Path, root, StringComparison.OrdinalIgnoreCase)))
                 throw new FolderAlreadyRegisteredException();
+            RequireAvailableSlot(registered.Count(item => !item.Paused));
             string auditActor = requestingActorSid ?? actorSid;
             descriptor = await state.RegisterFolderAsync(keys, root, new FolderSettings(), auditActor,
                 cancellationToken: cancellationToken).ConfigureAwait(false);
@@ -672,7 +696,7 @@ internal sealed class InstalledFolderHost : IAsyncDisposable
                     diagnostics, cancellationToken, timeProvider).ConfigureAwait(false);
                 _ = ObserveComponentAsync(network.Completion, "service.peer_accept_failed");
             }
-            else network?.NotifyFolderMembershipExpanded();
+            else if (network is not null) await network.NotifyFolderMembershipExpandedAsync().ConfigureAwait(false);
             StartFolderScheduler(runtime);
             diagnostics?.TryWrite(new("service.folder_added", "folder_host") { ItemsChanged = 1 });
             runtime = null;
@@ -719,7 +743,8 @@ internal sealed class InstalledFolderHost : IAsyncDisposable
             var ignore = new IgnoreMatcher(descriptor.Settings.IgnoreRules);
             transport = new TransportFolder(descriptor.Path, index, keys, deviceId, descriptor.Settings,
                 timeProvider: timeProvider, journal: diagnostics, uploadThrottle: uploadThrottle,
-                downloadThrottle: downloadThrottle, ignore: ignore);
+                downloadThrottle: downloadThrottle, ignore: ignore)
+            { Policy = TransferPolicy.ForFolder(deviceSettings, descriptor.Path, diagnostics) };
             scanner = transport.Scanner;
             await transport.RecoverBeforeExternalScanAsync(cancellationToken).ConfigureAwait(false);
             registration = status.RegisterFolder(transport, scanner);
@@ -793,7 +818,7 @@ internal sealed class InstalledFolderHost : IAsyncDisposable
     private void StartFolderScheduler(FolderRuntime folder)
     {
         var stop = CancellationTokenSource.CreateLinkedTokenSource(stopping.Token);
-        var scheduler = new RescanScheduler([new(folder.Scanner, folder.Interval, Coordinator: folder.Transport)], journal: diagnostics);
+        var scheduler = new RescanScheduler([new(folder.Scanner, folder.Interval, Coordinator: folder.Transport)], timeProvider, diagnostics);
         Task task = scheduler.RunAsync(stop.Token);
         folderSchedulers.Add(folder, (stop, task));
         _ = ObserveComponentAsync(task, "service.folder_scheduler_stopped", stop.Token);
@@ -872,26 +897,27 @@ internal sealed class InstalledFolderHost : IAsyncDisposable
 
     private async Task ScanAllAfterResumeAsync(string reason)
     {
-        var timer = System.Diagnostics.Stopwatch.StartNew();
-        try
+        foreach (var folder in SnapshotFolders())
         {
-            foreach (var folder in SnapshotFolders())
+            var folderTimer = System.Diagnostics.Stopwatch.StartNew();
+            try
             {
-                var folderTimer = System.Diagnostics.Stopwatch.StartNew();
                 folder.Transport.RequestScan();
                 var result = await folder.Transport.RunPassAsync(stopping.Token).ConfigureAwait(false);
                 if (result.ScansCompleted == 0) throw new IOException("Resume scan was deferred.");
                 diagnostics?.TryWrite(new("service.resume_scan_complete", reason)
-                    { ItemsVisited = result.ScannedEntries, ItemsDeferred = result.ScanProblems,
+                    { FolderFingerprint = DiagnosticFingerprint.FromId(folder.Id.Span),
+                        ItemsVisited = result.ScannedEntries, ItemsDeferred = result.ScanProblems,
                         ElapsedMilliseconds = folderTimer.Elapsed.TotalMilliseconds });
             }
-        }
-        catch (OperationCanceledException) when (stopping.IsCancellationRequested) { }
-        catch (Exception error)
-        {
-            diagnostics?.TryWrite(new("service.resume_scan_failed", reason)
-                { Level = DiagnosticLevel.Warning, ErrorCode = error.GetType().Name, Exception = error, HResult = error.HResult,
-                    ElapsedMilliseconds = timer.Elapsed.TotalMilliseconds });
+            catch (OperationCanceledException) when (stopping.IsCancellationRequested) { return; }
+            catch (Exception error) when (error is not OutOfMemoryException)
+            {
+                diagnostics?.TryWrite(new("service.resume_scan_failed", reason)
+                    { Level = DiagnosticLevel.Warning, FolderFingerprint = DiagnosticFingerprint.FromId(folder.Id.Span),
+                        ErrorCode = error.GetType().Name, Exception = error, HResult = error.HResult,
+                        ElapsedMilliseconds = folderTimer.Elapsed.TotalMilliseconds });
+            }
         }
     }
 
@@ -941,6 +967,7 @@ internal sealed class InstalledFolderHost : IAsyncDisposable
         IDisposable registration, FolderSettings settings, string path) : IAsyncDisposable
     {
         private FolderSettings settings = settings;
+        public ReadOnlyMemory<byte> Id { get; } = transport.FolderId;
         public FolderIndex Index { get; } = index;
         public FolderKeys Keys { get; } = keys;
         public Scanner Scanner { get; } = scanner;
@@ -957,6 +984,18 @@ internal sealed class InstalledFolderHost : IAsyncDisposable
             Keys.Dispose();
         }
     }
+
+    private void RequireAvailableSlot(int registeredActive)
+    {
+        // Unavailable roots still have a durable request to reopen. Do not
+        // persist a new active registration that would displace one on restart.
+        lock (folderGate)
+            if (Math.Max(registeredActive, folders.Count) >= MessageValidator.MaximumAnnouncedFolders)
+                throw new ActiveFolderLimitException();
+    }
+
+    internal sealed class ActiveFolderLimitException() : InvalidOperationException(
+        $"At most {MessageValidator.MaximumAnnouncedFolders} folders can be active. Pause another folder before adding or resuming one.");
 
     internal sealed class FolderAlreadyRegisteredException() : InvalidOperationException("This folder path is already registered.");
 

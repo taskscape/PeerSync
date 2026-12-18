@@ -84,8 +84,11 @@ public sealed class TransportFolderTests : IDisposable
         cDownloaded.ShouldBeGreaterThanOrEqualTo(data.Length);
     }
 
-    [Fact]
-    public async Task ChunkRequestsRotateAcrossAuthenticatedPeersAndVerifyFallbackContent()
+    [Theory]
+    [InlineData("bad-hash")]
+    [InlineData("refused")]
+    [InlineData("short")]
+    public async Task ChunkRequestsRotateAcrossAuthenticatedPeersAndVerifyFallbackContent(string failure)
     {
         await using var a = await NodeAsync(1); await using var b = await NodeAsync(2); await using var c = await NodeAsync(3);
         byte[] data = new byte[768 * 1024]; new Random(7041).NextBytes(data);
@@ -106,10 +109,11 @@ public sealed class TransportFolderTests : IDisposable
             {
                 Block = async (hash, length, token) =>
                 {
-                    Interlocked.Increment(ref cRequests);
-                    // The first response is deliberately corrupt. The scheduler must
-                    // reject it by hash and obtain the same content from another peer.
-                    if (Volatile.Read(ref cRequests) == 1) return new byte[length];
+                    if (Interlocked.Increment(ref cRequests) == 1)
+                    {
+                        if (failure == "refused") throw new System.Net.Sockets.SocketException((int)System.Net.Sockets.SocketError.ConnectionRefused);
+                        return new byte[failure == "short" ? length - 1 : length];
+                    }
                     return await inner.ReadBlockAsync(hash, length, token);
                 }
             };
@@ -233,8 +237,11 @@ public sealed class TransportFolderTests : IDisposable
         (sourceRequests + replicaRequests).ShouldBeLessThan(160);
     }
 
-    [Fact]
-    public async Task FinalChunkEndgameUsesAnotherPeerAndCancelsTheSlowerDuplicate()
+    [Theory]
+    [InlineData("cancel")]
+    [InlineData("reset")]
+    [InlineData("short")]
+    public async Task FinalChunkEndgameUsesAnotherPeerAndCancelsTheSlowerDuplicate(string failure)
     {
         await using var receiver = await NodeAsync(11); await using var slow = await NodeAsync(12); await using var fast = await NodeAsync(13);
         byte[] data = new byte[2 * 1024 * 1024 + 37]; new Random(2104).NextBytes(data);
@@ -262,7 +269,12 @@ public sealed class TransportFolderTests : IDisposable
                         slowStarted.TrySetResult();
                         try { await Task.Delay(Timeout.InfiniteTimeSpan, token); }
                         catch (OperationCanceledException) when (token.IsCancellationRequested)
-                        { slowCanceled.TrySetResult(); throw; }
+                        {
+                            slowCanceled.TrySetResult();
+                            if (failure == "reset") throw new System.Net.Sockets.SocketException((int)System.Net.Sockets.SocketError.ConnectionReset);
+                            if (failure == "short") return new byte[length - 1];
+                            throw;
+                        }
                     }
                     return await inner.ReadBlockAsync(hash, length, token);
                 }
@@ -366,6 +378,98 @@ public sealed class TransportFolderTests : IDisposable
         using var timeout = CancellationTokenSource.CreateLinkedTokenSource(Token); timeout.CancelAfter(TimeSpan.FromSeconds(5));
         while (!receiver.Index.RemotesForPath("pushed.txt").Any()) await Task.Delay(10, timeout.Token);
         receiver.Index.RemotesForPath("pushed.txt").ShouldContain(row => row.DeviceId.SequenceEqual(source.Id));
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task PolicyChangeDuringTransferDefersStagingAndResumesWithoutLosingWork(bool meteredChange)
+    {
+        await using var receiver = await NodeAsync(51);
+        await using var sender = await NodeAsync(52);
+        byte[] content = new byte[128 * 1024];
+        new Random(91).NextBytes(content);
+        File.WriteAllBytes(Path.Combine(sender.Root, "guarded.bin"), content);
+        await Scan(sender);
+        TransferPolicy.AvailableBytes(receiver.Root).ShouldBeGreaterThan(0);
+        const long reserve = 1L << 30;
+        bool metered = false;
+        long available = reserve + content.Length;
+        var settings = new DeviceSettings { PauseOnMeteredNetworks = true, PauseDownloadsBelowFreeBytes = reserve };
+        receiver.Engine.Policy = new TransferPolicy(settings, () => metered, () => available);
+        var source = sender.Engine.CreateHandler(receiver.Id);
+        int reads = 0;
+        var controlled = new ControlledHandler(source)
+        {
+            Block = async (hash, length, token) =>
+            {
+                var block = await source.ReadBlockAsync(hash, length, token);
+                if (Interlocked.Increment(ref reads) == 1)
+                {
+                    if (meteredChange) metered = true;
+                    else available = reserve - 1;
+                }
+                return block;
+            }
+        };
+        await using var peer = await receiver.Engine.ConnectAsync(new PushTransport(controlled, sender.Id), Token);
+        await peer.SynchronizeAsync(cancellationToken: Token);
+        string destination = Path.Combine(receiver.Root, "guarded.bin");
+        var paused = await receiver.Engine.RunPassAsync(Token);
+        paused.Deferred.ShouldBeGreaterThan(0);
+        paused.Failed.ShouldBe(0);
+        File.Exists(destination).ShouldBeFalse();
+        int before = reads;
+        (await receiver.Engine.RunPassAsync(Token)).Failed.ShouldBe(0);
+        reads.ShouldBe(before);
+        metered = false;
+        available = reserve + content.Length;
+        (await receiver.Engine.RunPassAsync(Token)).Applied.ShouldBe(1);
+        File.ReadAllBytes(destination).ShouldBe(content);
+    }
+
+    [Fact]
+    public void TransferSettingsDistinguishLocalTrafficUploadsAndDestinationHeadroom()
+    {
+        var settings = new DeviceSettings { PauseOnMeteredNetworks = true, PauseDownloadsBelowFreeBytes = 100 };
+        var policy = new TransferPolicy(settings, () => false, () => 105);
+        policy.LimitRate(lan: true).ShouldBeFalse();
+        policy.LimitRate(lan: false).ShouldBeTrue();
+        policy.RequireUpload();
+        policy.RequireDownload(5);
+        Should.Throw<TransferPausedException>(() => policy.RequireDownload(6));
+        var limited = new TransferPolicy(settings with { LimitLanTraffic = true }, () => true, () => 105);
+        limited.LimitRate(lan: true).ShouldBeTrue();
+        Should.Throw<TransferPausedException>(limited.RequireUpload);
+        Should.Throw<TransferPausedException>(() => limited.RequireDownload());
+        var disabled = new TransferPolicy(new DeviceSettings { PauseDownloadsBelowFreeBytes = 0 },
+            () => throw new InvalidOperationException(), () => throw new IOException());
+        disabled.RequireDownload(100);
+        disabled.RequireUpload();
+    }
+
+    [Fact]
+    public async Task TwoFoldersShareSlowUploadPermitsAndReportForwardProgressPastThirtySeconds()
+    {
+        using var shared = new TransferThrottle(32 * 1024);
+        using var stop = CancellationTokenSource.CreateLinkedTokenSource(Token);
+        stop.CancelAfter(TimeSpan.FromSeconds(75));
+        async Task EarnAsync(int length)
+        {
+            int previous = 0;
+            await shared.AcquireAsync(length, stop.Token, (earned, _) =>
+            {
+                earned.ShouldBeGreaterThan(previous);
+                earned.ShouldBeLessThan(length);
+                previous = earned;
+                return ValueTask.CompletedTask;
+            });
+            previous.ShouldBeGreaterThan(0);
+        }
+
+        var elapsed = System.Diagnostics.Stopwatch.StartNew();
+        await Task.WhenAll(EarnAsync(1024 * 1024), EarnAsync(64 * 1024));
+        elapsed.Elapsed.ShouldBeGreaterThan(TimeSpan.FromSeconds(30));
     }
 
     [Fact]

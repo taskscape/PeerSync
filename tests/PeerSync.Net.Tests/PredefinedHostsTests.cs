@@ -32,6 +32,19 @@ public sealed class PredefinedHostsTests
     }
 
     [Fact]
+    public async Task LinkLocalAddressesOnDifferentInterfacesRemainDistinct()
+    {
+        var dialed = new List<IPEndPoint>();
+        await using var discovery = new PredefinedHosts(() => ["[fe80::1%12]:47821", "[fe80::1%13]:47821"],
+            (endpoint, _) => { dialed.Add(endpoint); return ValueTask.CompletedTask; },
+            resolveAsync: (host, _) => Task.FromResult<IPAddress[]>([IPAddress.Parse(host)]));
+
+        await discovery.ResolveAndDialOnceAsync(TestContext.Current.CancellationToken);
+
+        dialed.Select(endpoint => endpoint.Address.ScopeId).ShouldBe([12L, 13L]);
+    }
+
+    [Fact]
     public async Task InvalidHostEntriesAreSkippedWithoutResolutionOrDial()
     {
         bool resolved = false;

@@ -10,6 +10,9 @@ namespace PeerSync.Net;
 /// work and cancel/drain requests before disposing their handler.</summary>
 public interface IPeerTransport : IAsyncDisposable
 {
+    bool IsLan => false;
+    bool ManagesBlockTimeouts => false;
+    bool SupportsSpeculativeReads => true;
     byte[] RemoteDeviceId { get; }
     ValueTask<Hello> ExchangeHelloAsync(Hello hello, CancellationToken cancellationToken = default);
     ValueTask<long> ReadIndexTargetAsync(CancellationToken cancellationToken = default);
@@ -63,8 +66,12 @@ public interface IPeerSessionIdentity
 /// bodies. Implementations honor cancellation and must allow concurrent calls.</summary>
 public interface IPeerRequestHandler : IAsyncDisposable
 {
+    void SetLanRoute(bool isLan) { }
     ValueTask<Hello> ExchangeHelloAsync(Hello hello, CancellationToken cancellationToken);
     ValueTask<long> ReadIndexTargetAsync(CancellationToken cancellationToken);
     ValueTask<PeerIndexPage> ReadIndexAsync(long afterSequence, int limit, CancellationToken cancellationToken);
     ValueTask<ReadOnlyMemory<byte>> ReadBlockAsync(ReadOnlyMemory<byte> hash, int length, CancellationToken cancellationToken);
+    ValueTask<ReadOnlyMemory<byte>> ReadBlockWithProgressAsync(ReadOnlyMemory<byte> hash, int length,
+        Func<int, CancellationToken, ValueTask>? progress, CancellationToken cancellationToken)
+        => ReadBlockAsync(hash, length, cancellationToken);
 }

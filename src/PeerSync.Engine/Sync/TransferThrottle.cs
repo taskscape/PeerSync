@@ -29,28 +29,37 @@ internal sealed class TransferThrottle : IDisposable
 
     /// <summary>Consumes permits in bounded slices and returns the time spent
     /// waiting. A zero rate is represented by not constructing a throttle.</summary>
-    internal async ValueTask<TimeSpan> AcquireAsync(int byteCount, CancellationToken cancellationToken)
+    internal async ValueTask<TimeSpan> AcquireAsync(int byteCount, CancellationToken cancellationToken,
+        Func<int, CancellationToken, ValueTask>? progress = null, Action? checkPolicy = null)
     {
         ObjectDisposedException.ThrowIf(Volatile.Read(ref disposed) != 0, this);
         ArgumentOutOfRangeException.ThrowIfNegative(byteCount);
         var elapsed = Stopwatch.StartNew();
+        TimeSpan nextReport = TimeSpan.FromSeconds(1);
         for (int remaining = byteCount; remaining > 0;)
         {
             cancellationToken.ThrowIfCancellationRequested();
             int slice = Math.Min(remaining, maximumSliceBytes);
             await AcquireSliceAsync(slice, cancellationToken).ConfigureAwait(false);
             remaining -= slice;
+            if (remaining > 0 && elapsed.Elapsed >= nextReport)
+            {
+                checkPolicy?.Invoke();
+                if (progress is not null) await progress(byteCount - remaining, cancellationToken).ConfigureAwait(false);
+                nextReport = elapsed.Elapsed + TimeSpan.FromSeconds(1);
+            }
         }
         return elapsed.Elapsed;
     }
 
     private async Task AcquireSliceAsync(int permits, CancellationToken cancellationToken)
     {
-        while (true)
+        // Queue one slice at a time. Competing folders must not race each
+        // other for the first permits after every refill.
+        await gate.WaitAsync(cancellationToken).ConfigureAwait(false);
+        try
         {
-            await gate.WaitAsync(cancellationToken).ConfigureAwait(false);
-            TimeSpan delay;
-            try
+            while (true)
             {
                 ObjectDisposedException.ThrowIf(Volatile.Read(ref disposed) != 0, this);
                 Refill();
@@ -59,12 +68,11 @@ internal sealed class TransferThrottle : IDisposable
                     tokens -= permits;
                     return;
                 }
-                delay = TimeSpan.FromSeconds((permits - tokens) / bytesPerSecond);
+                var delay = TimeSpan.FromSeconds((permits - tokens) / bytesPerSecond);
+                await Task.Delay(delay, clock, cancellationToken).ConfigureAwait(false);
             }
-            finally { gate.Release(); }
-
-            await Task.Delay(delay, clock, cancellationToken).ConfigureAwait(false);
         }
+        finally { gate.Release(); }
     }
 
     private void Refill()

@@ -68,7 +68,7 @@ public sealed class LanDiscoveryPacketTests
     }
 
     [Fact]
-    public async Task LiveMulticastDiscoversBothPeersOnAnActiveNonLoopbackInterfaceWithinFiveSeconds()
+    public async Task LiveMulticastDiscoversBothPeersOnSelectedInterfaceWithinFiveSeconds()
     {
         using var timeout = CancellationTokenSource.CreateLinkedTokenSource(TestContext.Current.CancellationToken);
         timeout.CancelAfter(TimeSpan.FromSeconds(5));
@@ -77,8 +77,16 @@ public sealed class LanDiscoveryPacketTests
         byte[] secondDevice = RandomNumberGenerator.GetBytes(32);
         var firstFound = new TaskCompletionSource<DiscoveredLanPeer>(TaskCreationOptions.RunContinuationsAsynchronously);
         var secondFound = new TaskCompletionSource<DiscoveredLanPeer>(TaskCreationOptions.RunContinuationsAsynchronously);
-        await using var first = new LanDiscovery(firstDevice, 47821, () => [(ReadOnlyMemory<byte>)folder]);
-        await using var second = new LanDiscovery(secondDevice, 47822, () => [(ReadOnlyMemory<byte>)folder]);
+        int? localPort = null;
+        if (Environment.GetEnvironmentVariable("PEERSYNC_TEST_LOOPBACK_ONLY") == "1")
+        {
+            using var reservation = new UdpClient(new IPEndPoint(IPAddress.Loopback, 0));
+            localPort = ((IPEndPoint)reservation.Client.LocalEndPoint!).Port;
+        }
+        await using var first = new LanDiscovery(firstDevice, 47821, () => [(ReadOnlyMemory<byte>)folder])
+            { LoopbackPort = localPort };
+        await using var second = new LanDiscovery(secondDevice, 47822, () => [(ReadOnlyMemory<byte>)folder])
+            { LoopbackPort = localPort };
         first.PeerDiscovered += peer =>
         {
             if (peer.DeviceId.AsSpan().SequenceEqual(secondDevice)) firstFound.TrySetResult(peer);
@@ -98,8 +106,89 @@ public sealed class LanDiscoveryPacketTests
         firstResult.Result.Port.ShouldBe(47822);
         secondResult.Result.DeviceId.ShouldBe(firstDevice);
         secondResult.Result.Port.ShouldBe(47821);
-        IPAddress.IsLoopback(firstResult.Result.Address).ShouldBeFalse();
-        IPAddress.IsLoopback(secondResult.Result.Address).ShouldBeFalse();
+        IPAddress.IsLoopback(firstResult.Result.Address).ShouldBe(localPort.HasValue);
+        IPAddress.IsLoopback(secondResult.Result.Address).ShouldBe(localPort.HasValue);
+    }
+
+    [Theory]
+    [InlineData(64)]
+    [InlineData(65)]
+    [InlineData(256)]
+    public void RotatingAnnouncementsCoverEveryFolderAndStayWithinPacketBounds(int count)
+    {
+        var folders = Enumerable.Range(0, count).Select(_ => (ReadOnlyMemory<byte>)RandomNumberGenerator.GetBytes(32)).ToArray();
+        int offset = 0;
+        var covered = new HashSet<ReadOnlyMemory<byte>>();
+        while (offset < count)
+        {
+            var page = LanDiscovery.NextAnnouncement(folders, ref offset);
+            var packet = LanDiscoveryPacket.Create(new byte[32], 47821, page, Epoch);
+            LanDiscoveryPacket.TryDecode(packet, out var decoded).ShouldBeTrue();
+            foreach (var id in page)
+            {
+                LanDiscoveryPacket.MatchesAnyFolder(decoded!, [id], Epoch).ShouldBeTrue();
+                covered.Add(id).ShouldBeTrue();
+            }
+        }
+        covered.Count.ShouldBe(count);
+        LanDiscovery.NextAnnouncement(folders, ref offset).First().ShouldBe(folders[0]);
+    }
+
+    [Fact]
+    public async Task InitialBindFailureRecoversWhileOtherFamilyIsUnavailable()
+    {
+        using var timeout = CancellationTokenSource.CreateLinkedTokenSource(TestContext.Current.CancellationToken);
+        timeout.CancelAfter(TimeSpan.FromSeconds(10));
+        using var owner = new Socket(AddressFamily.InterNetwork, SocketType.Dgram, ProtocolType.Udp)
+            { ExclusiveAddressUse = true };
+        owner.Bind(new IPEndPoint(IPAddress.Loopback, 0));
+        await using var lan = new LanDiscovery(new byte[32], 47821, () => [])
+        {
+            SupportsFamily = family => family == AddressFamily.InterNetwork,
+            LoopbackPort = ((IPEndPoint)owner.LocalEndPoint!).Port,
+        };
+        lan.Start();
+        lan.IsListening.ShouldBeFalse();
+        owner.Dispose();
+        while (!lan.IsListening) await Task.Delay(50, timeout.Token);
+        lan.Receiver(AddressFamily.InterNetworkV6).ShouldBeNull();
+        lan.Receiver(AddressFamily.InterNetwork).ShouldNotBeNull();
+    }
+
+    [Fact]
+    public async Task ReceiverSurvivesFolderRemovalAndReopensFailedSocket()
+    {
+        using var timeout = CancellationTokenSource.CreateLinkedTokenSource(TestContext.Current.CancellationToken);
+        timeout.CancelAfter(TimeSpan.FromSeconds(12));
+        byte[] folder = RandomNumberGenerator.GetBytes(32);
+        var found = new TaskCompletionSource<DiscoveredLanPeer>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var removed = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        int fail = 0;
+        await using var lan = new LanDiscovery(new byte[32], 47821, () =>
+        {
+            if (Interlocked.Exchange(ref fail, 0) != 0)
+            {
+                removed.TrySetResult();
+                throw new ObjectDisposedException("folder removed");
+            }
+            return [folder];
+        }) { LoopbackPort = 0 };
+        lan.PeerDiscovered += peer => found.TrySetResult(peer);
+        lan.Start();
+        var original = lan.Receiver(AddressFamily.InterNetwork)!;
+        var other = lan.Receiver(AddressFamily.InterNetworkV6);
+        original.Dispose();
+        while (lan.Receiver(AddressFamily.InterNetwork) is null || lan.Receiver(AddressFamily.InterNetwork) == original)
+            await Task.Delay(50, timeout.Token);
+        ReferenceEquals(lan.Receiver(AddressFamily.InterNetworkV6), other).ShouldBeTrue();
+        using var client = new UdpClient();
+        var address = (IPEndPoint)lan.Receiver(AddressFamily.InterNetwork)!.LocalEndPoint!;
+        byte[] packet = LanDiscoveryPacket.Create(RandomNumberGenerator.GetBytes(32), 47822, [folder]);
+        Interlocked.Exchange(ref fail, 1);
+        await client.SendAsync(packet, address, timeout.Token);
+        await removed.Task.WaitAsync(timeout.Token);
+        await client.SendAsync(packet, address, timeout.Token);
+        (await found.Task.WaitAsync(timeout.Token)).Port.ShouldBe(47822);
     }
 
     [Fact]
@@ -134,8 +223,11 @@ public sealed class LanDiscoveryPacketTests
         {
             string log = Path.Combine(root, "debug.jsonl");
             using var journal = new DiagnosticJournal(root, "lan_shutdown", debugEnabled: true);
+            int port;
+            using (var reservation = new UdpClient(new IPEndPoint(IPAddress.Loopback, 0)))
+                port = ((IPEndPoint)reservation.Client.LocalEndPoint!).Port;
             var discovery = new LanDiscovery(RandomNumberGenerator.GetBytes(32), 47821,
-                static () => [], journal);
+                static () => [], journal) { LoopbackPort = port };
             discovery.Start();
             await discovery.DisposeAsync();
 

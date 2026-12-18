@@ -147,6 +147,38 @@ For folder changes, restart the service only if the dashboard reports that a
 network policy could not be refreshed. Folder keys must never be placed in
 this file, logs or support bundles.
 
+### Transfer and discovery limits
+
+The service reads the following device settings at startup.
+
+- `uploadLimitBytesPerSec` and `downloadLimitBytesPerSec` are shared across
+  folders. Zero disables the corresponding limit. Direct connections on a
+  local subnet or loopback are exempt unless `limitLanTraffic` is true.
+  Relayed connections always use the configured rates.
+- `pauseOnMeteredNetworks` pauses file block transfers in both directions
+  when Windows reports a metered, roaming or over-limit Internet profile.
+  Scanning and peer discovery can continue.
+- `pauseDownloadsBelowFreeBytes` reserves free space on the destination
+  volume. The default is 1 GiB. Set it to zero to disable the check. The
+  engine rechecks before writing a chunk and retries deferred work after
+  conditions improve. Look for `transfer.paused` and `transfer.resumed`.
+
+Up to 256 folders can be active. On startup, excess registrations stay
+saved. If the journal reports `service.folder_capacity_reached`, pause an
+active folder and resume the desired one. LAN discovery rotates through
+groups of up to 64 folder tags. A tracker can accept 64 peers per folder.
+If one folder is full, the updated tracker reports that folder separately
+and accepts other memberships. The next announcement retries the full folder.
+
+Upgrade both peers to enable TCP transfers over an existing authenticated
+connection when a separate data connection fails, and to receive progress
+updates while the sender waits for upload permits.
+
+After sleep or a network change, the service refreshes predefined hosts
+without waiting for the next one-minute lookup. For a link-local IPv6 peer,
+include the local interface index in the address, as in `[fe80::1%12]:47821`.
+The index identifies the adapter on the computer where you enter the address.
+
 ## Health, logs and recovery
 
 ```powershell

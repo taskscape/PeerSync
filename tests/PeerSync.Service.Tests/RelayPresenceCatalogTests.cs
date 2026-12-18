@@ -16,7 +16,8 @@ public sealed class RelayPresenceCatalogTests
         folder[0] = 7;
         string peer = new('A', 64);
         DateTimeOffset now = new(2026, 10, 22, 20, 0, 0, TimeSpan.Zero);
-        catalog.Update(first, folder, new HashSet<string> { peer }, true, now);
+        catalog.Update(first, folder, new HashSet<string> { peer }, true, now).ShouldContain(peer);
+        catalog.Update(first, folder, new HashSet<string> { peer }, true, now).ShouldBeEmpty();
 
         catalog.TryGetFolder(second, peer, _ => true, now, out _).ShouldBeFalse();
         catalog.TryGetFolder(first, peer, _ => false, now, out _).ShouldBeFalse();

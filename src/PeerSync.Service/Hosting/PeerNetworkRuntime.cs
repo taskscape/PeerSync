@@ -48,7 +48,8 @@ internal sealed class PeerNetworkRuntime : IAsyncDisposable
     private readonly ConnectionManager connections;
     private readonly CancellationTokenSource stopping = new();
     private readonly PeerEndpointCatalog endpoints;
-    private readonly ConcurrentDictionary<string, Task> maintainers = new(StringComparer.Ordinal);
+    private sealed record Maintainer(Task Worker, SemaphoreSlim RouteChanged);
+    private readonly ConcurrentDictionary<string, Maintainer> maintainers = new(StringComparer.Ordinal);
     private readonly ConcurrentDictionary<Guid, Task> sessionWorkers = new();
     private readonly ConcurrentDictionary<Guid, Task> relayAcceptWorkers = new();
     private readonly ConcurrentDictionary<string, TaskCompletionSource<RelayOffer>> pendingRelayOffers = new(StringComparer.Ordinal);
@@ -58,6 +59,12 @@ internal sealed class PeerNetworkRuntime : IAsyncDisposable
     private readonly object maintainerGate = new();
     private Task? networkRecoveryTask;
     private bool networkRecoveryRequested;
+    private bool networkChanged;
+    private ICollection<Guid>? pendingSessionResets;
+    private readonly SemaphoreSlim discoveryGate = new(1, 1);
+    private DeviceSettings discoverySettings = new();
+    internal bool LoopbackDiscoveryOnly { get; set; }
+    internal bool HasLanDiscovery => discovery?.IsListening == true;
     private string? pendingNetworkRecoveryReason;
     private int coalescedNetworkRecoveryRequests;
     private QuicPeerListener? listener;
@@ -116,6 +123,7 @@ internal sealed class PeerNetworkRuntime : IAsyncDisposable
     {
         var runtime = new PeerNetworkRuntime(certificate, deviceId, getFolders, status, recordPending, diagnostics, timeProvider);
         runtime.useRelay = deviceSettings.UseRelay;
+        runtime.discoverySettings = deviceSettings;
         try
         {
             if (!QuicListener.IsSupported)
@@ -127,8 +135,8 @@ internal sealed class PeerNetworkRuntime : IAsyncDisposable
 
             (runtime.listener, runtime.tcpListener) = await BindListenersAsync(deviceSettings.ListenPort,
                 runtime.options, runtime.tcpOptions, diagnostics, cancellationToken).ConfigureAwait(false);
-            runtime.acceptTask = Task.WhenAll(runtime.AcceptQuicLoopAsync(runtime.stopping.Token),
-                runtime.AcceptTcpLoopAsync(runtime.stopping.Token));
+            runtime.acceptTask = SuperviseListenersAsync(runtime.AcceptQuicLoopAsync,
+                runtime.AcceptTcpLoopAsync, runtime.stopping.Token);
             diagnostics?.TryWrite(new("service.quic_listener_ready", "peer_network")
                 { Transport = DiagnosticTransport.Quic, ItemsChanged = deviceSettings.ListenPort });
             diagnostics?.TryWrite(new("service.tcp_listener_ready", "peer_network")
@@ -182,7 +190,7 @@ internal sealed class PeerNetworkRuntime : IAsyncDisposable
     {
         long started = Stopwatch.GetTimestamp();
         int retries = 0;
-        var endpoint = new IPEndPoint(IPAddress.Any, port);
+        var endpoint = new IPEndPoint(Socket.OSSupportsIPv6 ? IPAddress.IPv6Any : IPAddress.Any, port);
         while (true)
         {
             QuicPeerListener? quic = null;
@@ -195,6 +203,16 @@ internal sealed class PeerNetworkRuntime : IAsyncDisposable
                     diagnostics?.TryWrite(new("service.listener_bind_recovered", "peer_network")
                     { ItemsVisited = retries, ElapsedMilliseconds = Stopwatch.GetElapsedTime(started).TotalMilliseconds });
                 return (quic, tcp);
+            }
+            catch (SocketException error) when (endpoint.Address.Equals(IPAddress.IPv6Any) && Socket.OSSupportsIPv4
+                && error.SocketErrorCode is SocketError.AddressFamilyNotSupported or SocketError.AddressNotAvailable
+                    or SocketError.ProtocolNotSupported or SocketError.OperationNotSupported)
+            {
+                if (tcp is not null) await tcp.DisposeAsync().ConfigureAwait(false);
+                if (quic is not null) await quic.DisposeAsync().ConfigureAwait(false);
+                diagnostics?.TryWrite(new("service.listener_ipv4_only", "peer_network")
+                { Level = DiagnosticLevel.Warning, ErrorCode = error.SocketErrorCode.ToString() });
+                endpoint = new IPEndPoint(IPAddress.Any, port);
             }
             catch (SocketException error) when (error.SocketErrorCode == SocketError.AddressAlreadyInUse
                 && Stopwatch.GetElapsedTime(started) < ListenerBindRetryWindow)
@@ -236,6 +254,21 @@ internal sealed class PeerNetworkRuntime : IAsyncDisposable
         // so RequireApproval can report Pending rather than making approval impossible.
         return row?.Approval != DeviceApproval.Blocked && row is not { Approval: DeviceApproval.Approved, Pinned: false };
     });
+
+    internal static async Task SuperviseListenersAsync(Func<CancellationToken, Task> quic,
+        Func<CancellationToken, Task> tcp, CancellationToken token)
+    {
+        using var listeners = CancellationTokenSource.CreateLinkedTokenSource(token);
+        Task first = quic(listeners.Token), second = tcp(listeners.Token);
+        Task finished = await Task.WhenAny(first, second).ConfigureAwait(false);
+        // The host observes the pair as one component. Stop the surviving loop
+        // immediately, then drain both before releasing their shared resources.
+        await listeners.CancelAsync().ConfigureAwait(false);
+        try { await Task.WhenAll(first, second).ConfigureAwait(false); }
+        catch (OperationCanceledException) when (finished.IsCompletedSuccessfully || token.IsCancellationRequested) { }
+        if (!token.IsCancellationRequested)
+            throw new InvalidOperationException("A peer listener stopped unexpectedly.");
+    }
 
     private async Task AcceptQuicLoopAsync(CancellationToken cancellationToken)
     {
@@ -334,10 +367,10 @@ internal sealed class PeerNetworkRuntime : IAsyncDisposable
         if (peer.DeviceId.AsSpan().SequenceEqual(localDeviceId)) return;
         var endpoint = new IPEndPoint(peer.Address, peer.Port);
         string id = Convert.ToHexString(peer.DeviceId);
-        RememberEndpoint(id, endpoint, ConnectionSource.Lan);
+        bool changed = RememberEndpoint(id, endpoint, ConnectionSource.Lan);
         diagnostics?.TryWrite(new("service.lan_peer_discovered", "peer_network")
             { Transport = DiagnosticTransport.Quic, RemoteAddress = peer.Address });
-        EnsureMaintainer(id, peer.DeviceId);
+        EnsureMaintainer(id, peer.DeviceId, changed);
     }
 
     private Announce CreateAnnouncement(int port)
@@ -347,12 +380,10 @@ internal sealed class PeerNetworkRuntime : IAsyncDisposable
             announce.FolderIds.Add(ByteString.CopyFrom(folder.Keys.FolderId()));
         try
         {
-            foreach (IPAddress address in NetworkInterface.GetAllNetworkInterfaces()
+            foreach (IPAddress address in SelectLocalAddresses(NetworkInterface.GetAllNetworkInterfaces()
                 .Where(nic => nic.OperationalStatus == OperationalStatus.Up)
                 .SelectMany(nic => nic.GetIPProperties().UnicastAddresses)
-                .Select(unicast => unicast.Address)
-                .Where(IsDialableUnicast)
-                .DistinctBy(address => address.ToString()).Take(4))
+                .Select(unicast => unicast.Address), SupportsFamily))
                 announce.LocalEndpoints.Add(new RendezvousEndpoint { Address = address.ToString(), Port = (uint)port });
         }
         catch (NetworkInformationException error)
@@ -362,7 +393,7 @@ internal sealed class PeerNetworkRuntime : IAsyncDisposable
         }
         if (portMapper is not null)
             foreach (IPEndPoint endpoint in portMapper.PublicEndpoints.Where(endpoint =>
-                IsDialableUnicast(endpoint.Address)).Take(4))
+                SupportsFamily(endpoint.Address.AddressFamily) && IsDialableUnicast(endpoint.Address)).Take(4))
                 announce.LocalEndpoints.Add(new RendezvousEndpoint
                 { Address = endpoint.Address.ToString(), Port = (uint)endpoint.Port });
         return announce;
@@ -394,25 +425,33 @@ internal sealed class PeerNetworkRuntime : IAsyncDisposable
                     && folder.Settings.UseRelay
                     && folder.Keys.FolderId().AsSpan().SequenceEqual(message.PeerList.FolderId.Span));
                 var present = new HashSet<string>(StringComparer.Ordinal);
-                var discovered = new List<(string Key, byte[] DeviceId, bool HasDirectEndpoint)>();
+                var discovered = new List<(string Key, byte[] DeviceId, bool HasDirectEndpoint, bool Changed)>();
                 string folderFingerprint = DiagnosticFingerprint.FromId(message.PeerList.FolderId.Span);
+                if (message.PeerList.FolderFull)
+                {
+                    diagnostics?.TryWrite(new("tracker.folder_full", "rendezvous")
+                    { Level = DiagnosticLevel.Warning, FolderFingerprint = folderFingerprint, ErrorCode = "folder_capacity" });
+                    relayPresence.Update(server, message.PeerList.FolderId.Span, present, false, timeProvider.GetUtcNow());
+                    break;
+                }
                 foreach (Peer peer in message.PeerList.Peers.Take(1024))
                 {
                     if (peer.DeviceId.Length != 32 || peer.DeviceId.Span.SequenceEqual(localDeviceId)) continue;
                     string key = Convert.ToHexString(peer.DeviceId.Span);
                     present.Add(key);
                     int accepted = 0;
+                    bool changed = false;
                     foreach (RendezvousEndpoint endpoint in peer.Endpoints.Take(16))
                     {
                         if (!IPAddress.TryParse(endpoint.Address, out IPAddress? address)
                             || endpoint.Port is < 1 or > 65535 || !IsDialableUnicast(address)) continue;
                         if (address.IsIPv4MappedToIPv6) address = address.MapToIPv4();
-                        RememberEndpoint(key, new IPEndPoint(address, (int)endpoint.Port), ConnectionSource.Public);
+                        changed |= RememberEndpoint(key, new IPEndPoint(address, (int)endpoint.Port), ConnectionSource.Public);
                         accepted++;
                     }
-                    discovered.Add((key, peer.DeviceId.ToByteArray(), accepted != 0));
+                    discovered.Add((key, peer.DeviceId.ToByteArray(), accepted != 0, changed));
                 }
-                relayPresence.Update(server, message.PeerList.FolderId.Span, present,
+                var newRelays = relayPresence.Update(server, message.PeerList.FolderId.Span, present,
                     relayEnabled, timeProvider.GetUtcNow());
                 foreach (var peer in discovered)
                 {
@@ -422,7 +461,7 @@ internal sealed class PeerNetworkRuntime : IAsyncDisposable
                         ItemsVisited = peer.HasDirectEndpoint ? 1 : 0,
                         ItemsChanged = relayEnabled ? 1 : 0 });
                     if (peer.HasDirectEndpoint || relayEnabled)
-                        EnsureMaintainer(peer.Key, peer.DeviceId);
+                        EnsureMaintainer(peer.Key, peer.DeviceId, peer.Changed || newRelays.Contains(peer.Key));
                     else diagnostics?.TryWrite(new("tracker.peer_without_route", "rendezvous")
                     { Level = DiagnosticLevel.Warning, FolderFingerprint = folderFingerprint,
                         PeerFingerprint = DiagnosticFingerprint.FromId(peer.DeviceId),
@@ -446,6 +485,18 @@ internal sealed class PeerNetworkRuntime : IAsyncDisposable
         }
         return ValueTask.CompletedTask;
     }
+
+    private bool SupportsFamily(AddressFamily family) => family == AddressFamily.InterNetwork
+        ? Socket.OSSupportsIPv4 : family == AddressFamily.InterNetworkV6
+            && tcpListener?.LocalEndPoint.AddressFamily == family && listener?.LocalEndPoint.AddressFamily == family;
+
+    // Reserve room for both families even on multi-adapter systems.
+    internal static IEnumerable<IPAddress> SelectLocalAddresses(IEnumerable<IPAddress> addresses, Func<AddressFamily, bool> bound)
+        => addresses.Select(address => address.IsIPv4MappedToIPv6 ? address.MapToIPv4() : address)
+            .Where(address => bound(address.AddressFamily) && IsDialableUnicast(address)).Distinct()
+            .GroupBy(address => address.AddressFamily)
+            .SelectMany(group => group.Select((address, rank) => (address, rank)))
+            .OrderBy(item => item.rank).Take(4).Select(item => item.address);
 
     internal static bool IsDialableUnicast(IPAddress address)
     {
@@ -554,12 +605,22 @@ internal sealed class PeerNetworkRuntime : IAsyncDisposable
     private static string RelayOfferKey(Uri server, ReadOnlySpan<byte> peerId)
         => server.AbsoluteUri + "|" + Convert.ToHexString(peerId);
 
-    private void EnsureMaintainer(string key, byte[] deviceId)
+    internal int MaintainerCount => maintainers.Count;
+
+    private void EnsureMaintainer(string key, byte[] deviceId, bool wake = false)
     {
         Task task;
+        SemaphoreSlim routeChanged;
         lock (maintainerGate)
         {
-            if (maintainers.TryGetValue(key, out Task? existing) && !existing.IsCompleted) return;
+            if (stopping.IsCancellationRequested) return;
+            if (maintainers.TryGetValue(key, out var existing) && !existing.Worker.IsCompleted)
+            {
+                // Refreshing an unchanged address must not defeat backoff.
+                if (wake && existing.RouteChanged.CurrentCount == 0) existing.RouteChanged.Release();
+                return;
+            }
+            routeChanged = new SemaphoreSlim(0, 1);
             task = connections.MaintainConnectionAsync(deviceId, token =>
             {
                 token.ThrowIfCancellationRequested();
@@ -582,14 +643,23 @@ internal sealed class PeerNetworkRuntime : IAsyncDisposable
                     ItemsChanged = candidates.Count(candidate => candidate.Source == ConnectionSource.Relay),
                     ItemsDeferred = trackers.Count(tracker => !tracker.IsConnected) });
                 return ValueTask.FromResult<IReadOnlyList<ConnectionCandidate>>(candidates);
-            }, stopping.Token);
-            maintainers[key] = task;
+            }, routeChanged, stopping.Token);
+            maintainers[key] = new(task, routeChanged);
         }
         _ = task.ContinueWith(completed =>
         {
             lock (maintainerGate)
-                if (maintainers.TryGetValue(key, out Task? current) && ReferenceEquals(current, completed))
+            {
+                if (maintainers.TryGetValue(key, out var current) && ReferenceEquals(current.Worker, completed))
+                {
                     maintainers.TryRemove(key, out _);
+                    // An announcement can arrive after the idle wait expires
+                    // but before its worker publishes completion.
+                    if (completed.IsCompletedSuccessfully && routeChanged.CurrentCount != 0)
+                        EnsureMaintainer(key, deviceId);
+                }
+            }
+            routeChanged.Dispose();
             if (completed.IsFaulted)
                 diagnostics?.TryWrite(new("service.peer_reconnect_stopped", "peer_network")
                     { Level = DiagnosticLevel.Error, Exception = completed.Exception,
@@ -606,7 +676,14 @@ internal sealed class PeerNetworkRuntime : IAsyncDisposable
             if (Volatile.Read(ref disposed) != 0 || stopping.IsCancellationRequested) return;
             if (networkRecoveryRequested || networkRecoveryTask is { IsCompleted: false })
                 coalescedNetworkRecoveryRequests++;
+            bool changed = reason is "network_change" or "power_resume";
+            // A fresh dial during the delay already uses the new network.
+            // Policy changes also need to reset handshakes still in flight
+            // at the event, even when coalesced with an address change.
+            if (!networkRecoveryRequested || pendingSessionResets is not null)
+                pendingSessionResets = changed ? sessions.Keys : null;
             networkRecoveryRequested = true;
+            networkChanged |= changed;
             pendingNetworkRecoveryReason = reason;
             if (networkRecoveryTask is null || networkRecoveryTask.IsCompleted)
                 networkRecoveryTask = Task.Run(RecoverNetworkLoopAsync);
@@ -619,6 +696,7 @@ internal sealed class PeerNetworkRuntime : IAsyncDisposable
 
     internal async Task<bool> RefreshFolderPolicyAsync(DeviceSettings deviceSettings, CancellationToken cancellationToken)
     {
+        discoverySettings = deviceSettings;
         bool lanAvailable = await RefreshLanDiscoveryAsync(deviceSettings, cancellationToken).ConfigureAwait(false);
         foreach (TrackerClient tracker in trackers) tracker.Refresh();
         await RefreshPredefinedHostsAsync(cancellationToken).ConfigureAwait(false);
@@ -629,6 +707,13 @@ internal sealed class PeerNetworkRuntime : IAsyncDisposable
     private async Task<bool> RefreshLanDiscoveryAsync(DeviceSettings deviceSettings, CancellationToken cancellationToken)
     {
         cancellationToken.ThrowIfCancellationRequested();
+        await discoveryGate.WaitAsync(cancellationToken).ConfigureAwait(false);
+        try { return await UpdateLanDiscoveryAsync(deviceSettings).ConfigureAwait(false); }
+        finally { discoveryGate.Release(); }
+    }
+
+    private async Task<bool> UpdateLanDiscoveryAsync(DeviceSettings deviceSettings)
+    {
         bool wanted = deviceSettings.LanDiscovery && getFolders().Any(folder => folder.Settings.UseLan);
         if (!wanted)
         {
@@ -641,16 +726,17 @@ internal sealed class PeerNetworkRuntime : IAsyncDisposable
             }
             return true;
         }
-        if (discovery is not null) return true;
+        if (discovery is not null) return discovery.IsListening;
         var next = new LanDiscovery(localDeviceId, deviceSettings.ListenPort,
             () => getFolders().Where(folder => folder.Settings.UseLan)
-                .Select(folder => (ReadOnlyMemory<byte>)folder.Keys.FolderId()).ToArray(), diagnostics, timeProvider);
+                .Select(folder => (ReadOnlyMemory<byte>)folder.Keys.FolderId()).ToArray(), diagnostics, timeProvider)
+        { SupportsFamily = SupportsFamily, LoopbackPort = LoopbackDiscoveryOnly ? 0 : null };
         try
         {
             next.PeerDiscovered += OnLanPeerDiscovered;
             next.Start();
             discovery = next;
-            return true;
+            return next.IsListening;
         }
         catch (Exception error) when (error is SocketException or InvalidOperationException or PlatformNotSupportedException)
         {
@@ -664,6 +750,7 @@ internal sealed class PeerNetworkRuntime : IAsyncDisposable
 
     internal async Task RefreshFolderMembershipAsync(CancellationToken cancellationToken)
     {
+        await RefreshLanDiscoveryAsync(discoverySettings, cancellationToken).ConfigureAwait(false);
         foreach (TrackerClient tracker in trackers) tracker.Refresh();
         foreach (var session in sessions.ToArray())
         {
@@ -685,8 +772,9 @@ internal sealed class PeerNetworkRuntime : IAsyncDisposable
         RequestNetworkRecovery("folder_membership_change");
     }
 
-    internal void NotifyFolderMembershipExpanded()
+    internal async Task NotifyFolderMembershipExpandedAsync()
     {
+        await RefreshLanDiscoveryAsync(discoverySettings, stopping.Token).ConfigureAwait(false);
         foreach (TrackerClient tracker in trackers) tracker.Refresh();
         RequestNetworkRecovery("folder_membership_change");
     }
@@ -697,6 +785,8 @@ internal sealed class PeerNetworkRuntime : IAsyncDisposable
         {
             string reason;
             int coalescedRequests;
+            bool changed;
+            ICollection<Guid>? sessionResets;
             lock (networkRecoveryGate)
             {
                 if (!networkRecoveryRequested || stopping.IsCancellationRequested)
@@ -707,14 +797,18 @@ internal sealed class PeerNetworkRuntime : IAsyncDisposable
                 reason = pendingNetworkRecoveryReason ?? "network_change";
                 pendingNetworkRecoveryReason = null;
                 networkRecoveryRequested = false;
+                changed = networkChanged;
+                networkChanged = false;
+                sessionResets = pendingSessionResets;
+                pendingSessionResets = null;
                 coalescedRequests = coalescedNetworkRecoveryRequests;
                 coalescedNetworkRecoveryRequests = 0;
             }
-            await RecoverNetworkAsync(reason, coalescedRequests).ConfigureAwait(false);
+            await RecoverNetworkAsync(reason, coalescedRequests, changed, sessionResets).ConfigureAwait(false);
         }
     }
 
-    private async Task RecoverNetworkAsync(string reason, int coalescedRequests)
+    private async Task RecoverNetworkAsync(string reason, int coalescedRequests, bool changed, ICollection<Guid>? sessionResets)
     {
         CancellationToken token = stopping.Token;
         try
@@ -724,27 +818,35 @@ internal sealed class PeerNetworkRuntime : IAsyncDisposable
             // Coalesce address/availability callbacks and let LAN announcements
             // refresh endpoints before the immediate reconnect pass.
             await Task.Delay(TimeSpan.FromSeconds(1), timeProvider, token).ConfigureAwait(false);
-            RefreshTrackerAnnouncements();
-            KeyValuePair<Guid, IAsyncDisposable>[] activeSessions = sessions.ToArray();
-            foreach (var active in activeSessions)
+            if (changed) portMapper?.NetworkChanged();
+            await RefreshLanDiscoveryAsync(discoverySettings, token).ConfigureAwait(false);
+            if (changed)
+                foreach (TrackerClient tracker in trackers) tracker.NetworkRestored();
+            else RefreshTrackerAnnouncements();
+            foreach (Guid id in sessionResets ?? sessions.Keys)
             {
+                if (!sessions.TryGetValue(id, out var active)) continue;
                 diagnostics?.TryWrite(new("service.peer_session_reset", "network_recovery")
-                    { SessionId = active.Key, ErrorCode = reason });
-                try { await active.Value.DisposeAsync().ConfigureAwait(false); }
+                    { SessionId = id, ErrorCode = reason });
+                try { await active.DisposeAsync().ConfigureAwait(false); }
                 catch (Exception error)
                 {
                     diagnostics?.TryWrite(new("service.peer_session_reset_failed", "network_recovery")
-                        { Level = DiagnosticLevel.Warning, SessionId = active.Key,
+                        { Level = DiagnosticLevel.Warning, SessionId = id,
                             ErrorCode = error.GetType().Name, Exception = error, HResult = error.HResult });
                 }
             }
 
-            string[] knownPeers = endpoints.KnownPeerKeys();
+            // Relay-only peers can be waiting in backoff without a direct address.
+            string[] knownPeers = endpoints.KnownPeerKeys().Union(maintainers.Keys, StringComparer.Ordinal).ToArray();
             foreach (string peerKey in knownPeers)
             {
                 token.ThrowIfCancellationRequested();
-                EnsureMaintainer(peerKey, Convert.FromHexString(peerKey));
+                EnsureMaintainer(peerKey, Convert.FromHexString(peerKey), wake: true);
             }
+            // A long sleep can expire every route. Wake the resolver without
+            // holding up recovery on DNS or an unreachable configured host.
+            if (changed || reason == "folder_membership_change") predefinedHosts?.RequestRefresh();
             diagnostics?.TryWrite(new("service.network_recovery_complete", reason)
                 { ItemsVisited = knownPeers.Length, ItemsSkipped = coalescedRequests });
         }
@@ -789,8 +891,8 @@ internal sealed class PeerNetworkRuntime : IAsyncDisposable
 
         byte[] peerId = initial.RemoteDeviceId;
         string key = Convert.ToHexString(peerId);
-        RememberEndpoint(key, endpoint, source);
-        EnsureMaintainer(key, peerId);
+        bool changed = RememberEndpoint(key, endpoint, source);
+        EnsureMaintainer(key, peerId, changed);
     }
 
     private bool TryFindConnectedEndpoint(IPEndPoint endpoint, out string? peerKey, out byte[]? peerId)
@@ -807,10 +909,8 @@ internal sealed class PeerNetworkRuntime : IAsyncDisposable
         peerKey = null; peerId = null; return false;
     }
 
-    private void RememberEndpoint(string peerKey, IPEndPoint endpoint, ConnectionSource source)
-    {
-        endpoints.Remember(peerKey, endpoint, source);
-    }
+    private bool RememberEndpoint(string peerKey, IPEndPoint endpoint, ConnectionSource source)
+        => endpoints.Remember(peerKey, endpoint, source);
 
     private IEnumerable<ConnectionCandidate> CreateTransportCandidates(PeerEndpointCatalog.PeerEndpoint peerEndpoint)
     {
@@ -847,9 +947,10 @@ internal sealed class PeerNetworkRuntime : IAsyncDisposable
         ArgumentNullException.ThrowIfNull(deviceId);
         ArgumentNullException.ThrowIfNull(peerEndpoints);
         string key = Convert.ToHexString(deviceId);
+        bool changed = false;
         foreach ((IPEndPoint address, ConnectionSource source) in peerEndpoints)
-            RememberEndpoint(key, address, source);
-        EnsureMaintainer(key, deviceId);
+            changed |= RememberEndpoint(key, address, source);
+        EnsureMaintainer(key, deviceId, changed);
     }
 
     public async ValueTask ConnectToPeerOverTcpForTestAsync(IPEndPoint endpoint, CancellationToken cancellationToken)
@@ -1031,11 +1132,12 @@ internal sealed class PeerNetworkRuntime : IAsyncDisposable
             catch (ObjectDisposedException) { }
             catch (Exception error) { acceptFailure = error; }
         await connections.DisposeAsync().ConfigureAwait(false);
-        Task[] workers = sessionWorkers.Values.Concat(maintainers.Values).Concat(relayAcceptWorkers.Values).ToArray();
+        Task[] workers = sessionWorkers.Values.Concat(maintainers.Values.Select(item => item.Worker)).Concat(relayAcceptWorkers.Values).ToArray();
         try { await Task.WhenAll(workers).ConfigureAwait(false); } catch (OperationCanceledException) { } catch { }
         foreach (IAsyncDisposable session in sessions.Values)
             try { await session.DisposeAsync().ConfigureAwait(false); } catch { }
         CryptographicOperations.ZeroMemory(localDeviceId);
+        discoveryGate.Dispose();
         stopping.Dispose();
         diagnostics?.TryWrite(new("service.peer_network_stopped", "shutdown"));
         if (acceptFailure is not null) ExceptionDispatchInfo.Capture(acceptFailure).Throw();

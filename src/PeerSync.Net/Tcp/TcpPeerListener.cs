@@ -40,8 +40,23 @@ public sealed class TcpPeerListener : IAsyncDisposable
         ArgumentNullException.ThrowIfNull(endpoint); ArgumentNullException.ThrowIfNull(options); options.Validate();
         ArgumentOutOfRangeException.ThrowIfLessThan(backlog, 1);
         var listener = new TcpListener(endpoint);
-        listener.Start(backlog);
-        return new(listener, options);
+        try
+        {
+            if (endpoint.Address.Equals(IPAddress.IPv6Any) && Socket.OSSupportsIPv4)
+            {
+                // A non-exclusive dual-mode bind can succeed on Windows while
+                // a previous IPv4-only listener still owns all IPv4 traffic.
+                listener.ExclusiveAddressUse = true;
+                listener.Server.DualMode = true;
+            }
+            listener.Start(backlog);
+            return new(listener, options);
+        }
+        catch
+        {
+            listener.Dispose();
+            throw;
+        }
     }
 
     public async ValueTask<TcpPeerSession> AcceptAsync(CancellationToken cancellationToken = default)
@@ -75,7 +90,9 @@ public sealed class TcpPeerListener : IAsyncDisposable
             await ssl.ReadExactlyAsync(remotePortBytes, timeout.Token).ConfigureAwait(false);
             int peerPort = System.Buffers.Binary.BinaryPrimitives.ReadUInt16BigEndian(remotePortBytes);
             if (peerPort == 0) throw new AuthenticationException("The peer did not advertise a valid TCP listener port.");
-            var peerEndPoint = new IPEndPoint(remoteEndPoint.Address, peerPort);
+            // A router may translate the listening port. Reuse the route that
+            // actually completed mutual TLS for all outbound data lanes.
+            var peerEndPoint = new IPEndPoint(remoteEndPoint.Address, remoteEndPoint.Port);
             var session = new TcpPeerSession(this, ssl, client, remoteId, ticket, peerEndPoint);
             CryptographicOperations.ZeroMemory(ticket);
             created = session;
@@ -125,6 +142,7 @@ public sealed class TcpPeerListener : IAsyncDisposable
         }
         catch (OperationCanceledException) when (lifetime.IsCancellationRequested) { }
         catch (ObjectDisposedException) when (lifetime.IsCancellationRequested) { }
+        catch (Exception error) { incoming.Writer.TryComplete(error); throw; }
         finally { incoming.Writer.TryComplete(); }
     }
 
@@ -152,7 +170,8 @@ public sealed class TcpPeerListener : IAsyncDisposable
                 await ssl.ReadExactlyAsync(advertisedPortBytes, timeout.Token).ConfigureAwait(false);
                 int advertisedPort = System.Buffers.Binary.BinaryPrimitives.ReadUInt16BigEndian(advertisedPortBytes);
                 if (advertisedPort == 0) throw new AuthenticationException("The peer advertised an invalid TCP listener port.");
-                remote = new IPEndPoint(remote.Address, advertisedPort);
+                remote = new IPEndPoint(remote.Address.IsIPv4MappedToIPv6 ? remote.Address.MapToIPv4() : remote.Address,
+                    advertisedPort);
                 stage = "control_ticket";
                 byte[] ticket = RandomNumberGenerator.GetBytes(TicketLength);
                 var session = new TcpPeerSession(this, ssl, client, remoteId, ticket, remote);

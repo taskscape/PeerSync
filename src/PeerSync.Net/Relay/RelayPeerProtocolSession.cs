@@ -1,7 +1,6 @@
 using System.Collections.Concurrent;
 using System.Security.Authentication;
 using System.Security.Cryptography;
-using System.Threading.Channels;
 using Google.Protobuf;
 using PeerSync.Core.Diagnostics;
 using PeerSync.Core.Sync;
@@ -26,10 +25,7 @@ internal sealed class RelayPeerProtocolSession : IAsyncDisposable
     private readonly Hello remoteHello;
     private readonly CancellationTokenSource lifetime = new();
     private readonly ConcurrentDictionary<ulong, TaskCompletionSource<IMessage>> pendingIndex = new();
-    private readonly Channel<BlockResponse> blockResponses = Channel.CreateBounded<BlockResponse>(
-        new BoundedChannelOptions(MessageValidator.MaximumBlockRequests)
-        { SingleReader = true, SingleWriter = true, FullMode = BoundedChannelFullMode.Wait });
-    private readonly SemaphoreSlim blockRequestGate = new(1, 1);
+    private readonly OrderedBlockChannel blocks;
     private readonly SemaphoreSlim inboundBlockGate = new(1, 1);
     private readonly ConcurrentDictionary<int, Task> inbound = new();
     private readonly TaskCompletionSource closed = new(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -39,7 +35,6 @@ internal sealed class RelayPeerProtocolSession : IAsyncDisposable
     private Task readLoop = Task.CompletedTask;
     private long requestId;
     private int inboundId;
-    private int awaitingBlockResponses;
     private int disposed;
 
     private RelayPeerProtocolSession(RelayTransport connection, PeerFrameStream frames,
@@ -50,6 +45,7 @@ internal sealed class RelayPeerProtocolSession : IAsyncDisposable
         this.connection = connection; this.frames = frames; this.handshakeOptions = handshakeOptions;
         Authentication = authentication; this.remoteHello = remoteHello.Clone(); this.folders = folders;
         this.diagnostics = diagnostics; this.strike = strike; this.requestTimeout = requestTimeout;
+        blocks = new(frames, requestTimeout, DisposeAsync, lifetime.Token);
     }
 
     internal PeerAuthenticationContext Authentication { get; }
@@ -137,51 +133,20 @@ internal sealed class RelayPeerProtocolSession : IAsyncDisposable
     {
         if (requests.Count is < 1 or > MessageValidator.MaximumBlockRequests)
             throw new ArgumentOutOfRangeException(nameof(requests));
-        using var timeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, lifetime.Token);
-        timeout.CancelAfter(requestTimeout);
-        await blockRequestGate.WaitAsync(timeout.Token).ConfigureAwait(false);
-        try
+        var batch = new BlockRequestBatch { FolderId = ByteString.CopyFrom(folder.FolderId) };
+        foreach (PeerBlockRequest item in requests)
         {
-            var batch = new BlockRequestBatch { FolderId = ByteString.CopyFrom(folder.FolderId) };
-            foreach (PeerBlockRequest item in requests)
-            {
-                if (item.ChunkHash.Length != 32 || item.Length is <= 0 or > MessageValidator.MaximumBlockBytes)
-                    throw new ArgumentException("Invalid relay block request.", nameof(requests));
-                batch.Requests.Add(new BlockRequest
-                { ChunkHash = ByteString.CopyFrom(item.ChunkHash.Span), Length = (uint)item.Length });
-            }
-            MessageValidator.Validate(batch, folder.Keys);
-            Volatile.Write(ref awaitingBlockResponses, requests.Count);
-            await frames.WriteAsync(batch, timeout.Token).ConfigureAwait(false);
-            var results = new PeerBlockResult[requests.Count];
-            for (int index = 0; index < requests.Count; index++)
-            {
-                BlockResponse response = await blockResponses.Reader.ReadAsync(timeout.Token).ConfigureAwait(false);
-                MessageValidator.Validate(response);
-                if (!CryptographicOperations.FixedTimeEquals(response.ChunkHash.Span, requests[index].ChunkHash.Span))
-                    throw new InvalidDataException("Relay block response is out of order.");
-                if (response.PayloadCase == BlockResponse.PayloadOneofCase.ErrorCode)
-                    results[index] = new(ReadOnlyMemory<byte>.Empty, response.ErrorCode);
-                else
-                {
-                    if (response.Data.Length != requests[index].Length
-                        || !CryptographicOperations.FixedTimeEquals(Blake3.Hasher.Hash(response.Data.Span).AsSpan(),
-                            requests[index].ChunkHash.Span))
-                        throw new InvalidDataException("Relay block response contains invalid bytes.");
-                    results[index] = new(response.Data.Memory, null);
-                }
-            }
-            diagnostics?.TryWrite(new("transport.request_complete", "relay_block")
-            { SessionId = SessionId, Transport = DiagnosticTransport.Relay,
-                Bytes = results.Where(result => result.ErrorCode is null).Sum(result => result.Data.Length) });
-            return results;
+            if (item.ChunkHash.Length != 32 || item.Length is <= 0 or > MessageValidator.MaximumBlockBytes)
+                throw new ArgumentException("Invalid relay block request.", nameof(requests));
+            batch.Requests.Add(new BlockRequest
+            { ChunkHash = ByteString.CopyFrom(item.ChunkHash.Span), Length = (uint)item.Length });
         }
-        catch
-        {
-            _ = DisposeAsync().AsTask();
-            throw;
-        }
-        finally { blockRequestGate.Release(); }
+        MessageValidator.Validate(batch, folder.Keys);
+        PeerBlockResult[] results = await blocks.SendAsync(batch, cancellationToken).ConfigureAwait(false);
+        diagnostics?.TryWrite(new("transport.request_complete", "relay_block")
+        { SessionId = SessionId, Transport = DiagnosticTransport.Relay,
+            Bytes = results.Where(result => result.ErrorCode is null).Sum(result => result.Data.Length) });
+        return results;
     }
 
     private async Task ReadLoopAsync()
@@ -218,9 +183,7 @@ internal sealed class RelayPeerProtocolSession : IAsyncDisposable
                         }, CancellationToken.None, TaskContinuationOptions.ExecuteSynchronously, TaskScheduler.Default);
                         break;
                     case BlockResponse block:
-                        if (Interlocked.Decrement(ref awaitingBlockResponses) < 0
-                            || !blockResponses.Writer.TryWrite(block))
-                            throw new InvalidDataException("Unexpected relay block response.");
+                        blocks.Receive(block);
                         break;
                     case IndexSummary or IndexUpdate:
                         ulong id = message is IndexSummary summary ? summary.RequestId : ((IndexUpdate)message).RequestId;
@@ -290,8 +253,8 @@ internal sealed class RelayPeerProtocolSession : IAsyncDisposable
                         var response = new BlockResponse { ChunkHash = item.ChunkHash };
                         try
                         {
-                            ReadOnlyMemory<byte> data = await folder.Handler.ReadBlockAsync(item.ChunkHash.Memory,
-                                checked((int)item.Length), cancellationToken).ConfigureAwait(false);
+                            ReadOnlyMemory<byte> data = await BlockTransfer.ReadSourceAsync(folder.Handler, item, frames,
+                                remoteHello.Capabilities, cancellationToken).ConfigureAwait(false);
                             byte[] copy = data.ToArray();
                             if (copy.Length != item.Length || !CryptographicOperations.FixedTimeEquals(
                                 Blake3.Hasher.Hash(copy).AsSpan(), item.ChunkHash.Span))
@@ -322,7 +285,7 @@ internal sealed class RelayPeerProtocolSession : IAsyncDisposable
             Level = DiagnosticLevel.Warning, ErrorCode = error.GetType().Name, Exception = error, HResult = error.HResult });
         foreach (TaskCompletionSource<IMessage> completion in pendingIndex.Values)
             completion.TrySetException(error);
-        blockResponses.Writer.TryComplete(error);
+        blocks.Complete(error);
         _ = DisposeAsync().AsTask();
     }
 
@@ -340,7 +303,7 @@ internal sealed class RelayPeerProtocolSession : IAsyncDisposable
             try { await frames.WriteAsync(new Close { Reason = CloseReason.PeerShutdown }, timeout.Token)
                 .ConfigureAwait(false); } catch { }
             await lifetime.CancelAsync().ConfigureAwait(false);
-            blockResponses.Writer.TryComplete();
+            blocks.Complete();
             await connection.DisposeAsync().ConfigureAwait(false);
             try { await readLoop.ConfigureAwait(false); } catch { }
             try { await Task.WhenAll(inbound.Values.ToArray()).ConfigureAwait(false); } catch { }
@@ -349,6 +312,7 @@ internal sealed class RelayPeerProtocolSession : IAsyncDisposable
                 if (folder.Transport is not null) try { await folder.Transport.DisposeAsync().ConfigureAwait(false); } catch { }
                 try { await folder.Handler.DisposeAsync().ConfigureAwait(false); } catch { }
             }
+            await blocks.DisposeAsync().ConfigureAwait(false);
             await frames.DisposeAsync().ConfigureAwait(false);
             diagnostics?.TryWrite(new("transport.disconnected", "relay_session")
             { SessionId = SessionId, Transport = DiagnosticTransport.Relay });
@@ -356,6 +320,6 @@ internal sealed class RelayPeerProtocolSession : IAsyncDisposable
         }
         catch (Exception error) { closed.TrySetException(error); throw; }
         finally
-        { blockRequestGate.Dispose(); inboundBlockGate.Dispose(); lifetime.Dispose(); }
+        { inboundBlockGate.Dispose(); lifetime.Dispose(); }
     }
 }

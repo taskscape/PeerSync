@@ -171,10 +171,20 @@ public sealed class RendezvousFlowTests
         using FolderKeys keys = FolderKeys.CreateNew();
         byte[] block = [1, 2, 3, 4];
         byte[] hash = Blake3.Hasher.Hash(block).AsSpan().ToArray();
-        var aliceFolders = new PeerFolderRegistration[]
-        { new(keys, _ => AuthDecision.Allowed, _ => new TestHandler(aliceId, block)) };
-        var bobFolders = new PeerFolderRegistration[]
-        { new(keys, _ => AuthDecision.Allowed, _ => new TestHandler(bobId, block)) };
+        using FolderKeys other = FolderKeys.CreateNew();
+        byte[] otherBlock = [6, 5, 4];
+        var started = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var finish = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        PeerFolderRegistration[] aliceFolders =
+        [
+            new(keys, _ => AuthDecision.Allowed, _ => new TestHandler(aliceId, block)),
+            new(other, _ => AuthDecision.Allowed, _ => new TestHandler(aliceId, otherBlock))
+        ];
+        PeerFolderRegistration[] bobFolders =
+        [
+            new(keys, _ => AuthDecision.Allowed, _ => new TestHandler(bobId, block, started, finish)),
+            new(other, _ => AuthDecision.Allowed, _ => new TestHandler(bobId, otherBlock))
+        ];
         Func<Hello> hello = () => new Hello { ProtocolVersion = 1, UtcTicks = DateTime.UtcNow.Ticks };
         Task<RelayPeerProtocolSession> startAlice = RelayPeerProtocolSession.StartAsync(await protocolDial,
             hello, aliceFolders, null, null, TimeSpan.FromSeconds(15), timeout.Token).AsTask();
@@ -183,14 +193,102 @@ public sealed class RendezvousFlowTests
         await Task.WhenAll(startAlice, startBob);
         await using RelayPeerProtocolSession aliceSession = await startAlice;
         await using RelayPeerProtocolSession bobSession = await startBob;
-        aliceSession.AuthenticatedFolders.Count.ShouldBe(1);
-        bobSession.AuthenticatedFolders.Count.ShouldBe(1);
-        IPeerTransport aliceFolder = aliceSession.AuthenticatedFolders[0].Transport!;
+        aliceSession.AuthenticatedFolders.Count.ShouldBe(2);
+        bobSession.AuthenticatedFolders.Count.ShouldBe(2);
+        static IPeerTransport Find(RelayPeerProtocolSession peer, FolderKeys folder)
+            => peer.AuthenticatedFolders.Single(f => f.FolderId.AsSpan().SequenceEqual(folder.FolderId())).Transport!;
+        IPeerTransport aliceFolder = Find(aliceSession, keys);
+        IPeerTransport second = Find(aliceSession, other);
         (await aliceFolder.ReadIndexTargetAsync(timeout.Token)).ShouldBe(0);
+        using var duplicate = CancellationTokenSource.CreateLinkedTokenSource(timeout.Token);
+        var attempt = aliceFolder.ReadBlockAsync(hash, block.Length, duplicate.Token).AsTask();
+        await started.Task.WaitAsync(timeout.Token);
+        duplicate.Cancel();
+        try
+        {
+            await Should.ThrowAsync<OperationCanceledException>(() => attempt);
+            (await second.ReadIndexTargetAsync(timeout.Token)).ShouldBe(0);
+        }
+        finally { finish.TrySetResult(); }
+        byte[] otherHash = Blake3.Hasher.Hash(otherBlock).AsSpan().ToArray();
+        (await second.ReadBlockAsync(otherHash, otherBlock.Length, timeout.Token)).ToArray().ShouldBe(otherBlock);
+        aliceSession.Closed.IsCompleted.ShouldBeFalse();
         (await aliceFolder.ReadBlockAsync(hash, block.Length, timeout.Token)).ToArray().ShouldBe(block);
-        IPeerTransport bobFolder = bobSession.AuthenticatedFolders[0].Transport!;
+        IPeerTransport bobFolder = Find(bobSession, keys);
         (await bobFolder.ReadIndexTargetAsync(timeout.Token)).ShouldBe(0);
         (await bobFolder.ReadBlockAsync(hash, block.Length, timeout.Token)).ToArray().ShouldBe(block);
+    }
+
+    [Fact]
+    public async Task DisconnectedTrackerRetriesImmediatelyAfterNetworkReturn()
+    {
+        using var device = Certificate(server: false);
+        using var stop = CancellationTokenSource.CreateLinkedTokenSource(TestContext.Current.CancellationToken);
+        stop.CancelAfter(TimeSpan.FromSeconds(55));
+        string root = Path.GetFullPath(Path.Combine("artifacts", "tests", "tracker-recovery", Guid.NewGuid().ToString("N")));
+        using var journal = new DiagnosticJournal(root, "tracker");
+        int attempts = 0;
+        var waiting = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var retried = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        journal.EntryWritten += (entry, _) =>
+        {
+            if (entry.Event == "tracker.session_failed" && Volatile.Read(ref attempts) == 4) waiting.TrySetResult();
+        };
+        using var blocked = new System.Net.Sockets.Socket(System.Net.Sockets.AddressFamily.InterNetwork,
+            System.Net.Sockets.SocketType.Stream, System.Net.Sockets.ProtocolType.Tcp);
+        blocked.Bind(new IPEndPoint(IPAddress.Loopback, 0));
+        await using var tracker = new TrackerClient(new Uri($"https://{blocked.LocalEndPoint}"), device, () =>
+        {
+            if (Interlocked.Increment(ref attempts) == 5) retried.TrySetResult();
+            return new Announce { ListenPort = 47821 };
+        }, (_, _) => ValueTask.CompletedTask, journal);
+        tracker.Start();
+        await waiting.Task.WaitAsync(stop.Token);
+        tracker.Refresh();
+        await Task.Delay(200, stop.Token);
+        retried.Task.IsCompleted.ShouldBeFalse();
+        tracker.NetworkRestored();
+        await retried.Task.WaitAsync(TimeSpan.FromSeconds(4), stop.Token);
+    }
+
+    [Fact]
+    public async Task NetworkReturnInterruptsStalledTrackerHandshake()
+    {
+        using var device = Certificate(server: false);
+        using var stop = CancellationTokenSource.CreateLinkedTokenSource(TestContext.Current.CancellationToken);
+        stop.CancelAfter(TimeSpan.FromSeconds(15));
+        using var blocked = new System.Net.Sockets.TcpListener(IPAddress.Loopback, 0);
+        blocked.Start();
+        await using var tracker = new TrackerClient(new Uri($"https://{blocked.LocalEndpoint}"), device,
+            () => new Announce { ListenPort = 47821 }, (_, _) => ValueTask.CompletedTask);
+        tracker.Start();
+        using var original = await blocked.AcceptTcpClientAsync(stop.Token);
+        byte[] header = new byte[1];
+        await original.GetStream().ReadExactlyAsync(header, stop.Token);
+        header[0].ShouldBe((byte)22); // TLS handshake, deliberately left unanswered.
+        tracker.IsConnected.ShouldBeFalse();
+        tracker.NetworkRestored();
+        using var retry = await blocked.AcceptTcpClientAsync(stop.Token).AsTask().WaitAsync(TimeSpan.FromSeconds(5), stop.Token);
+        await retry.GetStream().ReadExactlyAsync(header, stop.Token);
+        header[0].ShouldBe((byte)22);
+    }
+
+    [Fact]
+    public async Task NetworkReturnInterruptsMaximumTrackerBackoffAndCoalescesSignals()
+    {
+        using var device = Certificate(server: false);
+        using var stop = CancellationTokenSource.CreateLinkedTokenSource(TestContext.Current.CancellationToken);
+        stop.CancelAfter(TimeSpan.FromSeconds(5));
+        await using var tracker = new TrackerClient(new Uri("https://127.0.0.1:47821"), device,
+            () => new Announce { ListenPort = 47821 }, (_, _) => ValueTask.CompletedTask, null);
+        Task<bool> delay = tracker.WaitToReconnectAsync(TimeSpan.FromSeconds(256), stop.Token);
+        tracker.Refresh();
+        delay.IsCompleted.ShouldBeFalse();
+        tracker.NetworkRestored();
+        (await delay).ShouldBeTrue();
+        for (int i = 0; i < 50; i++) tracker.NetworkRestored();
+        (await tracker.WaitToReconnectAsync(TimeSpan.Zero, stop.Token)).ShouldBeTrue();
+        (await tracker.WaitToReconnectAsync(TimeSpan.Zero, stop.Token)).ShouldBeFalse();
     }
 
     private static TrackerClient Client(Uri origin, X509Certificate2 server, X509Certificate2 identity, byte[] folderId,
@@ -264,7 +362,8 @@ public sealed class RendezvousFlowTests
             "device-test", X509KeyStorageFlags.UserKeySet | X509KeyStorageFlags.Exportable);
     }
 
-    private sealed class TestHandler(byte[] localId, byte[] block) : IPeerRequestHandler
+    private sealed class TestHandler(byte[] localId, byte[] block,
+        TaskCompletionSource? start = null, TaskCompletionSource? finish = null) : IPeerRequestHandler
     {
         public ValueTask<Hello> ExchangeHelloAsync(Hello hello, CancellationToken cancellationToken)
             => ValueTask.FromResult(new Hello { ProtocolVersion = 1, DeviceId = ByteString.CopyFrom(localId),
@@ -273,9 +372,13 @@ public sealed class RendezvousFlowTests
             => ValueTask.FromResult(0L);
         public ValueTask<PeerIndexPage> ReadIndexAsync(long afterSequence, int limit, CancellationToken cancellationToken)
             => ValueTask.FromResult(new PeerIndexPage(afterSequence, afterSequence, []));
-        public ValueTask<ReadOnlyMemory<byte>> ReadBlockAsync(ReadOnlyMemory<byte> hash, int length,
+        public async ValueTask<ReadOnlyMemory<byte>> ReadBlockAsync(ReadOnlyMemory<byte> hash, int length,
             CancellationToken cancellationToken)
-            => ValueTask.FromResult<ReadOnlyMemory<byte>>(block);
+        {
+            start?.TrySetResult();
+            if (finish is not null) await finish.Task.WaitAsync(cancellationToken);
+            return block;
+        }
         public ValueTask DisposeAsync() => ValueTask.CompletedTask;
     }
 }

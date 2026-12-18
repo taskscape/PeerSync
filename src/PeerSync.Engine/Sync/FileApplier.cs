@@ -32,6 +32,7 @@ public sealed partial class FileApplier
     private readonly FolderSettings settings;
     private readonly DiagnosticJournal? journal;
     private readonly TimeProvider clock;
+    internal TransferPolicy? Policy { get; set; }
     internal Action<string>? Checkpoint { get; set; }
 
     public FileApplier(string rootPath, FolderIndex index, FolderKeys keys, byte[] ownDevice,
@@ -127,6 +128,8 @@ public sealed partial class FileApplier
         using var parent = parentProbe?.Directory ?? tree.Directory(ApplyState.Parent(desired.Path));
         string temporary = ""; byte[] temporaryId = [];
         bool replaceKind = known is { Deleted: false } && known.Type != desired.Type;
+        if (!desired.Deleted && desired.Type == 0 && (decision.RequiresContent || replaceKind))
+            Policy?.RequireDownload();
         using var tempHandle = !desired.Deleted && (decision.RequiresContent || replaceKind)
             ? OpenTemporary(tree, parent, desired.Path, out temporary, out temporaryId, desired.Type == 1, session, cancellationToken) : null;
         var state = new ApplyState { Root = tree.Identity.ToArray(), Version = desired, Vector = decision.Vector,
@@ -139,7 +142,7 @@ public sealed partial class FileApplier
             byte[] source = winner.SourceDevice.ToArray();
             using var borrowed = new SafeFileHandle(tempHandle.DangerousGetHandle(), ownsHandle: false);
             using var stream = new FileStream(borrowed, FileAccess.ReadWrite, 0, isAsync: false);
-            await new ChunkAssembler(tree, index, journal).AssembleAsync(desired, stream,
+            await new ChunkAssembler(tree, index, journal, Policy).AssembleAsync(desired, stream,
                 (hash, length, token) => fetch(source, hash, length, token),
                 fetchBatch is null ? null : (requests, endgame, token) => fetchBatch(source, requests, endgame, token), cancellationToken).ConfigureAwait(false);
             stream.Flush(flushToDisk: true);

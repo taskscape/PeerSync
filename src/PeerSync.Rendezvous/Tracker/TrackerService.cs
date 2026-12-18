@@ -92,10 +92,13 @@ internal sealed class TrackerService(PresenceRegistry presence, Relay.RelayRegis
                         { SessionId = session.SessionId, PeerFingerprint = DiagnosticFingerprint.FromId(deviceId),
                             ItemsVisited = request.Announce.FolderIds.Count });
                         foreach (ByteString folderId in request.Announce.FolderIds)
-                            diagnostics.TryWrite(new("rendezvous.folder_announced", "tracker")
-                            { SessionId = session.SessionId,
+                        {
+                            bool full = session.FullFolders.Contains(Convert.ToHexString(folderId.Span));
+                            diagnostics.TryWrite(new(full ? "rendezvous.folder_full" : "rendezvous.folder_announced", "tracker")
+                            { SessionId = session.SessionId, Level = full ? DiagnosticLevel.Warning : DiagnosticLevel.Information,
                                 FolderFingerprint = DiagnosticFingerprint.FromId(folderId.Span),
                                 PeerFingerprint = DiagnosticFingerprint.FromId(deviceId) });
+                        }
                         break;
                     case ClientMessage.PayloadOneofCase.PunchRequest:
                         if (!presence.RequestPunch(session, request.PunchRequest.DeviceId.Span,

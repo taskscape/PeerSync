@@ -138,6 +138,32 @@ public sealed class RescanSchedulerTests : IDisposable
     }
 
     [Fact]
+    public async Task CoordinatedLockedFileIsRetriedWithoutWatcherOrPeer()
+    {
+        string root = Tree("coordinated-retry");
+        string path = Path.Combine(root, "locked");
+        await File.WriteAllTextAsync(path, "retry", Token);
+        using var keys = FolderKeys.CreateNew();
+        await using var index = await FolderIndex.OpenAsync(Path.Combine(fixture, "retry.db"), Token);
+        await using var folder = new TransportFolder(root, index, keys, new byte[32]);
+        using var locked = File.Open(path, FileMode.Open, FileAccess.ReadWrite, FileShare.None);
+        var scheduler = new RescanScheduler([new(folder.Scanner, WatchChanges: false, Coordinator: folder)]);
+        using var stop = CancellationTokenSource.CreateLinkedTokenSource(Token);
+        Task running = scheduler.RunAsync(stop.Token);
+        try
+        {
+            var first = await Next(scheduler);
+            first.Pass!.ScanProblems.ShouldBe(1);
+            index.LocalFiles.Find("locked").ShouldBeNull();
+            locked.Dispose();
+            var next = await scheduler.Outcomes.ReadAsync(Token).AsTask().WaitAsync(TimeSpan.FromSeconds(20), Token);
+            next.Pass!.ScansCompleted.ShouldBe(1);
+            index.LocalFiles.Find("locked").ShouldNotBeNull();
+        }
+        finally { stop.Cancel(); await running.WaitAsync(TimeSpan.FromSeconds(5), Token); }
+    }
+
+    [Fact]
     public async Task ProcessWidePermitSerializesSchedulersAndCancelledWaitersDoNotReleaseIt()
     {
         string firstRoot = Tree("first"), secondRoot = Tree("second");

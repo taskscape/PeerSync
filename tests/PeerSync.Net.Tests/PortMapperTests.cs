@@ -128,6 +128,48 @@ public sealed class PortMapperTests
         gateway.TcpCreates.ShouldBe(1);
     }
 
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task SameAddressGatewayReplacementUsesNewLeaseAndAddress(bool routeChanged)
+    {
+        var clock = new MutableClock();
+        var home = new Gateway();
+        var office = new Gateway { External = IPAddress.Parse("203.0.113.8"), UdpPublicPort = 51111 };
+        await using var mapper = new PortMapper(47821, timeProvider: clock);
+        await mapper.ObserveDeviceAsync(home);
+        clock.Advance(TimeSpan.FromMinutes(1));
+        if (routeChanged)
+        {
+            mapper.NetworkChanged();
+            mapper.PublicEndpoints.ShouldBeEmpty();
+        }
+        await mapper.ObserveDeviceAsync(office);
+        mapper.PublicEndpoints.ShouldContain(new IPEndPoint(office.External, 51111));
+        mapper.PublicEndpoints.All(ep => ep.Address.Equals(office.External)).ShouldBeTrue();
+        clock.Advance(TimeSpan.FromMinutes(70));
+        await mapper.RenewDueAsync(TestContext.Current.CancellationToken);
+        office.TcpCreates.ShouldBe(2);
+        home.TcpCreates.ShouldBe(1);
+    }
+
+    [Fact]
+    public async Task PreviousGatewayCannotRestoreOldAddressAfterAnOutstandingLookupFinishes()
+    {
+        var delayed = new TaskCompletionSource<IPAddress>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var home = new Gateway { PendingExternal = delayed };
+        var office = new Gateway { External = IPAddress.Parse("203.0.113.8") };
+        await using var mapper = new PortMapper(47821);
+        var previous = mapper.ObserveDeviceAsync(home);
+        mapper.NetworkChanged();
+        await mapper.ObserveDeviceAsync(office);
+        delayed.SetResult(home.External);
+        await previous;
+        home.TcpCreates.ShouldBe(0);
+        home.UdpCreates.ShouldBe(0);
+        mapper.PublicEndpoints.Single().Address.ShouldBe(office.External);
+    }
+
     private sealed class MutableClock : TimeProvider
     {
         private DateTimeOffset now = new(2026, 10, 23, 0, 0, 0, TimeSpan.Zero);

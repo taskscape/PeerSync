@@ -97,6 +97,7 @@ public static class MessageValidator
                 {
                     BlockResponse.PayloadOneofCase.Data => response.Data.Length is > 0 and <= MaximumBlockBytes
                         && CryptographicOperations.FixedTimeEquals(Blake3.Hasher.Hash(response.Data.Span).AsSpan(), response.ChunkHash.Span),
+                    BlockResponse.PayloadOneofCase.ProgressBytes => response.ProgressBytes is > 0 and < MaximumBlockBytes,
                     BlockResponse.PayloadOneofCase.ErrorCode => response.ErrorCode is > BlockError.None and <= BlockError.Unavailable,
                     _ => false,
                 }, MessageFailure.InvalidBlockResponse);

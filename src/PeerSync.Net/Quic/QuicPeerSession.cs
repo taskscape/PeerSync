@@ -31,6 +31,7 @@ public sealed class QuicPeerSession : IAsyncDisposable
     private readonly CancellationTokenSource lifetime = new();
     private readonly SemaphoreSlim inboundBlockSlots;
     private readonly SemaphoreSlim outboundBlockSlots;
+    private readonly List<(AuthenticatedFolder Folder, PeerFrameStream Stream)> idleBlockStreams = [];
     private readonly ConcurrentDictionary<int, Task> blockTasks = new();
     private Task blockAcceptLoop = Task.CompletedTask;
     private Task controlMonitor = Task.CompletedTask;
@@ -46,6 +47,7 @@ public sealed class QuicPeerSession : IAsyncDisposable
         this.connection = connection; this.control = control; Authentication = authentication;
         this.remoteHello = remoteHello.Clone(); this.folders = folders; this.options = options;
         this.initiator = initiator;
+        IsLan = LocalNetwork.Contains(connection.RemoteEndPoint.Address);
         inboundBlockSlots = new SemaphoreSlim(options.MaximumConcurrentBlockStreams, options.MaximumConcurrentBlockStreams);
         outboundBlockSlots = new SemaphoreSlim(options.MaximumConcurrentBlockStreams, options.MaximumConcurrentBlockStreams);
     }
@@ -57,6 +59,8 @@ public sealed class QuicPeerSession : IAsyncDisposable
     public bool IsInitiator => initiator;
     public Task Closed => disposedCompletion.Task;
     public EndPoint RemoteEndPoint => connection.RemoteEndPoint;
+    internal bool IsLan { get; }
+    internal ulong RemoteCapabilities => remoteHello.Capabilities;
     public Hello RemoteHello => remoteHello.Clone();
     public IReadOnlyList<AuthenticatedFolder> AuthenticatedFolders => folders.AsReadOnly();
 
@@ -138,6 +142,7 @@ public sealed class QuicPeerSession : IAsyncDisposable
                 // The authenticated control Hello is the clock sample for this
                 // folder handler. Observe it before any index or block request can
                 // reach the clock-gated engine.
+                folder.Handler.SetLanRoute(IsLan);
                 _ = await folder.Handler.ExchangeHelloAsync(remoteHello, token).ConfigureAwait(false);
                 bool localOpens = initiator;
                 QuicStream stream;
@@ -150,7 +155,7 @@ public sealed class QuicPeerSession : IAsyncDisposable
                         throw new TimeoutException($"Timed out waiting for the peer folder stream (initiator={initiator}, localFolders={folders.Count}).", error);
                     }
                 }
-                var transport = new QuicFolderTransport(this, connection, stream, Authentication, folder,
+                var transport = new QuicFolderTransport(this, stream, Authentication, folder,
                     outboundBlockSlots, options.RequestTimeout);
                 folder.AttachTransport(transport);
                 LogTransportEvent("transport.folder_stream_opened", "quic_index", items: 1);
@@ -195,23 +200,51 @@ public sealed class QuicPeerSession : IAsyncDisposable
         catch (Exception error) { ReportTransportFailure(error); }
     }
 
+    // The caller holds one outbound slot. Reuse streams only for the folder
+    // they authenticated. Retire a different folder's idle stream when the
+    // pool is full so even peers that reserve a slot per stream can accept us.
+    internal async ValueTask<PeerFrameStream> RentBlockStreamAsync(AuthenticatedFolder folder, CancellationToken token)
+    {
+        PeerFrameStream? retired = null;
+        lock (idleBlockStreams)
+        {
+            int index = idleBlockStreams.FindIndex(entry => entry.Folder == folder);
+            if (index >= 0)
+            {
+                var stream = idleBlockStreams[index].Stream;
+                idleBlockStreams.RemoveAt(index);
+                return stream;
+            }
+            if (idleBlockStreams.Count > outboundBlockSlots.CurrentCount)
+            {
+                retired = idleBlockStreams[0].Stream;
+                idleBlockStreams.RemoveAt(0);
+            }
+        }
+        if (retired is not null) await retired.DisposeAsync().ConfigureAwait(false);
+        var opened = await connection.OpenOutboundStreamAsync(QuicStreamType.Bidirectional, token).ConfigureAwait(false);
+        LogTransportEvent("transport.block_stream_opened", "quic_block");
+        return new PeerFrameStream(opened);
+    }
+
+    internal void ReturnBlockStream(AuthenticatedFolder folder, PeerFrameStream stream)
+    {
+        lock (idleBlockStreams) idleBlockStreams.Add((folder, stream));
+    }
+
     private async Task AcceptBlockStreamsAsync()
     {
         try
         {
             while (!lifetime.IsCancellationRequested)
             {
-                await inboundBlockSlots.WaitAsync(lifetime.Token).ConfigureAwait(false);
-                QuicStream stream;
-                try { stream = await connection.AcceptInboundStreamAsync(lifetime.Token).ConfigureAwait(false); }
-                catch { inboundBlockSlots.Release(); throw; }
+                QuicStream stream = await connection.AcceptInboundStreamAsync(lifetime.Token).ConfigureAwait(false);
                 int id = Interlocked.Increment(ref nextBlockTaskId);
                 Task task = RouteBlockStreamAsync(stream);
                 blockTasks.TryAdd(id, task);
                 _ = task.ContinueWith(completed =>
                 {
                     blockTasks.TryRemove(id, out _);
-                    inboundBlockSlots.Release();
                     if (completed.Exception is { } failure)
                     {
                         Exception error = failure.GetBaseException();
@@ -230,20 +263,33 @@ public sealed class QuicPeerSession : IAsyncDisposable
     private async Task RouteBlockStreamAsync(QuicStream stream)
     {
         await using var framed = new PeerFrameStream(stream);
-        ProtocolFrame? frame = await framed.ReadAsync(lifetime.Token).ConfigureAwait(false);
-        if (frame is null) return;
-        if (WireMessageCodec.Decode(frame.Value) is not BlockRequestBatch request)
-            throw new ProtocolException(ProtocolError.UnknownMessageType);
-        string folderId = Convert.ToHexString(request.FolderId.Span);
-        AuthenticatedFolder? folder = folders.FirstOrDefault(item =>
-            CryptographicOperations.FixedTimeEquals(item.FolderId, request.FolderId.Span));
-        if (folder?.Transport is null)
+        AuthenticatedFolder? folder = null;
+        // The remote pool may be larger than ours. Idle streams should hold
+        // neither a processing slot nor a partially buffered large frame.
+        while (await framed.WaitForDataAsync(lifetime.Token).ConfigureAwait(false))
         {
-            options.AddStrike?.Invoke(RemoteDeviceId, MessageFailure.FolderNotAuthorized);
-            throw new AuthenticationException("Block stream targets an unauthorized folder.");
+            await inboundBlockSlots.WaitAsync(lifetime.Token).ConfigureAwait(false);
+            try
+            {
+                ProtocolFrame? frame = await framed.ReadAsync(lifetime.Token).ConfigureAwait(false);
+                if (frame is null) return;
+                if (WireMessageCodec.Decode(frame.Value) is not BlockRequestBatch request)
+                    throw new ProtocolException(ProtocolError.UnknownMessageType);
+                if (folder is null)
+                {
+                    folder = folders.FirstOrDefault(item =>
+                        CryptographicOperations.FixedTimeEquals(item.FolderId, request.FolderId.Span));
+                    if (folder?.QuicTransport is null)
+                    {
+                        options.AddStrike?.Invoke(RemoteDeviceId, MessageFailure.FolderNotAuthorized);
+                        throw new AuthenticationException("Block stream targets an unauthorized folder.");
+                    }
+                    LogTransportEvent("transport.block_stream_accepted", "quic_block");
+                }
+                await folder.QuicTransport!.ServeBlockBatchAsync(framed, request, lifetime.Token).ConfigureAwait(false);
+            }
+            finally { inboundBlockSlots.Release(); }
         }
-        LogTransportEvent("transport.block_stream_accepted", "quic_block");
-        await folder.QuicTransport!.ServeBlockStreamAsync(framed, request, lifetime.Token).ConfigureAwait(false);
     }
 
     internal void ReportTransportFailure(Exception error)
@@ -326,6 +372,11 @@ public sealed class QuicPeerSession : IAsyncDisposable
             try { if (folder.Transport is not null) await folder.Transport.DisposeAsync().ConfigureAwait(false); }
             catch (Exception error) { (failures ??= []).Add(error); }
         }
+        for (int i = 0; i < options.MaximumConcurrentBlockStreams; i++)
+            await outboundBlockSlots.WaitAsync().ConfigureAwait(false);
+        foreach (var entry in idleBlockStreams)
+            try { await entry.Stream.DisposeAsync().ConfigureAwait(false); } catch { }
+        idleBlockStreams.Clear();
         try { await controlMonitor.ConfigureAwait(false); } catch (Exception error) { (failures ??= []).Add(error); }
         try { await blockAcceptLoop.ConfigureAwait(false); } catch (Exception error) { (failures ??= []).Add(error); }
         try { await Task.WhenAll(blockTasks.Values).ConfigureAwait(false); }

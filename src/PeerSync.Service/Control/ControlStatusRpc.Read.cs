@@ -171,14 +171,22 @@ internal sealed partial class ControlStatusRpc
             var host = runtime.RequireFolderHost();
             foreach (var folder in host.ListFolders())
             {
+                var active = folder.Paused ? null : host.FindRuntime(folder.Id);
                 var info = new Wire.FolderInfo
                 {
                     FolderId = Convert.ToHexString(folder.Id), Path = folder.Path,
                     Access = folder.Access.ToString(), Paused = folder.Paused,
+                    Unavailable = !folder.Paused && active is null,
                 };
                 if (!TryAdd(message, () => message.Folders.Add(info), () => message.Folders.RemoveAt(message.Folders.Count - 1))) break;
-                if (folder.Paused) continue;
-                foreach (var peer in host.ListPeers(info.FolderId))
+                if (active is null) continue;
+                try { AddDetails(active.Index, info); }
+                catch (ObjectDisposedException) { message.Truncated = true; }
+            }
+
+            void AddDetails(FolderIndex index, Wire.FolderInfo info)
+            {
+                foreach (var peer in index.Devices.ReadAll().OrderBy(row => Convert.ToHexString(row.DeviceId), StringComparer.Ordinal))
                 {
                     var item = new Wire.FolderPeerInfo
                     {
@@ -193,7 +201,6 @@ internal sealed partial class ControlStatusRpc
                     if (peer.LastSeenTicks is { } ticks) item.Peer.LastSeenUtcTicks = ticks;
                     if (!TryAdd(message, () => message.Peers.Add(item), () => message.Peers.RemoveAt(message.Peers.Count - 1))) break;
                 }
-                var index = host.ResolveFolder(info.FolderId).Index;
                 int archivedVisited = 0;
                 foreach (var archive in index.ArchivesByAge())
                 {

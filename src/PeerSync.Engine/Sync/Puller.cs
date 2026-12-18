@@ -43,6 +43,7 @@ public sealed class Puller : IDisposable
     private readonly Scanner scanner;
     private readonly ConcurrentDictionary<string, byte> recentRemoteWrites = new(StringComparer.Ordinal);
     private readonly FileApplier files;
+    internal TransferPolicy? Policy { get => files.Policy; set => files.Policy = value; }
     private readonly DirectoryApplier directories;
     private readonly StagingCleaner staging;
     private readonly DirectoryPublicationWorker? publications;
@@ -57,6 +58,7 @@ public sealed class Puller : IDisposable
     private readonly Channel<PullPassResult> outcomes = Channel.CreateBounded<PullPassResult>(new BoundedChannelOptions(128)
     { SingleReader = false, SingleWriter = false, FullMode = BoundedChannelFullMode.DropOldest, AllowSynchronousContinuations = false });
     public ChannelReader<PullPassResult> Outcomes => outcomes.Reader;
+    internal event Action<TimeSpan>? RetryScheduled;
     internal Scanner Scanner => scanner;
     private byte[]? rootId;
     private bool initialized;
@@ -192,13 +194,38 @@ public sealed class Puller : IDisposable
         {
             ObjectDisposedException.ThrowIf(Volatile.Read(ref disposed) != 0, this);
             journal?.TryWrite(new("puller.pass_start", "pull") { SessionId = session });
-            var result = await RunPassCoreAsync(cancellationToken).ConfigureAwait(false);
+            PullPassResult result;
+            try { result = await RunPassCoreAsync(cancellationToken).ConfigureAwait(false); }
+            catch (TransferPausedException)
+            {
+                // A policy transition during staging leaves the signed work
+                // queued. Recover any intent before the next scan or apply.
+                result = new(0, 0, 1, 0, 0, 0, false, AddSeconds(Now, 15));
+            }
+            // Installed hosts run individual passes (including peer and resume
+            // passes), not RunAsync. Publish deadlines while holding the pass
+            // gate so an older pass cannot overwrite a newer retry.
+            if (RetryScheduled is { } schedule)
+            {
+                long now = Now;
+                long next = result.MoreWork ? now : result.NextAttemptTicks ?? long.MaxValue;
+                if (Volatile.Read(ref scanRequested) != 0) next = Math.Min(next, scanRetryTicks);
+                else if (stagingRetryAttempt != 0) next = Math.Min(next, nextStagingTicks);
+                schedule(next == long.MaxValue ? Timeout.InfiniteTimeSpan :
+                    TimeSpan.FromTicks(Math.Clamp(next - now, 0, 600 * TimeSpan.TicksPerSecond)));
+            }
             journal?.TryWrite(new("puller.pass_complete", "pull") { SessionId = session, ItemsVisited = result.Visited,
                 ItemsChanged = result.Applied, ItemsDeferred = result.Deferred + result.Failed });
             outcomes.Writer.TryWrite(result);
             return result;
         }
-        catch (Exception error) { Failure("puller.pass_failed", session, error); throw; }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested) { throw; }
+        catch (Exception error)
+        {
+            if (Retryable(error)) RetryScheduled?.Invoke(TimeSpan.FromSeconds(RescanScheduler.BackoffSeconds(0)));
+            Failure("puller.pass_failed", session, error);
+            throw;
+        }
         finally { gate.Release(); }
     }
 
@@ -384,6 +411,16 @@ public sealed class Puller : IDisposable
                         await index.ClearPullRetryAsync(row.PathKey, row.Work.Fingerprint, token).ConfigureAwait(false);
                     }
                     else { deferred++; await RetryAsync(row, null, token).ConfigureAwait(false); }
+                }
+                catch (TransferPausedException)
+                {
+                    if (index.ReadApplyIntents().Any())
+                    {
+                        recovered += await files.RecoverAsync(token).ConfigureAwait(false);
+                        Volatile.Write(ref scanRequested, 1);
+                    }
+                    return new(visited, applied, deferred + 1, failed, recovered, scans, false, AddSeconds(Now, 15))
+                    { ScansCompleted = scansCompleted, ScannedEntries = scanEntries, ScanProblems = scanProblems };
                 }
                 catch (Exception error) when (Retryable(error))
                 {

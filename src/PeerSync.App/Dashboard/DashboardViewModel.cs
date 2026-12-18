@@ -58,7 +58,7 @@ internal sealed partial class DashboardViewModel : ObservableObject
             throw new InvalidDataException("The control stream did not provide a full snapshot.");
         string previous = SelectedFolderId;
         bool foldersChanged = ReplaceIfChanged(Folders, update.Folders.Select(folder => new FolderItem(
-            folder.FolderId, folder.Path, folder.Access, folder.Paused ? "Paused" : "Active")
+            folder.FolderId, folder.Path, folder.Access, folder.Paused ? "Paused" : folder.Unavailable ? "Unavailable" : "Active")
             {
                 ConnectedPeers = update.Peers.Count(row => row.FolderId == folder.FolderId
                     && row.Peer.Transport is "Quic" or "Tcp" or "Relay"),
@@ -184,10 +184,11 @@ internal sealed record FolderItem(string Id, string Path, string Access, string 
     public int ConnectedPeers { get; init; }
     public bool CompleteSnapshot { get; init; } = true;
     public string Name => System.IO.Path.GetFileName(Path.TrimEnd('\\', '/')) is { Length: > 0 } name ? name : Path;
-    public string PauseLabel => State == "Paused" ? "Resume" : "Pause";
-    public string StatusText => State == "Paused" ? "Paused" : ConnectedPeers > 0 ? "Connected"
+    public string PauseLabel => State == "Paused" ? "Resume" : State == "Unavailable" ? "Retry" : "Pause";
+    public string StatusText => State is "Paused" or "Unavailable" ? State : ConnectedPeers > 0 ? "Connected"
         : CompleteSnapshot ? "Waiting for a device" : "Status incomplete";
-    public string StatusDetail => State == "Paused" ? "Sync is paused" : !CompleteSnapshot ? "Limited service snapshot"
+    public string StatusDetail => State == "Paused" ? "Sync is paused" : State == "Unavailable" ? "Could not open folder"
+        : !CompleteSnapshot ? "Limited service snapshot"
         : $"{ConnectedPeers} {(ConnectedPeers == 1 ? "device" : "devices")} connected";
     public string AccessDisplay => Access switch { "ReadWrite" => "Read & write", "ReadOnly" => "Read only", "EncryptedOnly" => "Encrypted only", _ => Access };
     public override string ToString() => $"{Path}  ·  {State}";

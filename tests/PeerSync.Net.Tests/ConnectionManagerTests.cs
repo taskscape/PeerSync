@@ -416,6 +416,33 @@ public sealed class ConnectionManagerTests
         ]);
     }
 
+    [Fact]
+    public async Task ChangedRouteWakesSleepingMaintainerWithoutWaitingForBackoff()
+    {
+        using var stop = CancellationTokenSource.CreateLinkedTokenSource(TestContext.Current.CancellationToken);
+        using var changed = new SemaphoreSlim(0, 1);
+        await using var manager = new ConnectionManager(Id(1));
+        int calls = 0;
+        var retried = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        Task worker = manager.MaintainConnectionAsync(Id(2), _ =>
+        {
+            if (Interlocked.Increment(ref calls) == 2) retried.TrySetResult();
+            return ValueTask.FromResult<IReadOnlyList<ConnectionCandidate>>([]);
+        }, changed, stop.Token);
+        try
+        {
+            calls.ShouldBe(1);
+            changed.Release();
+            await retried.Task.WaitAsync(TimeSpan.FromSeconds(5), stop.Token);
+            changed.CurrentCount.ShouldBe(0);
+        }
+        finally
+        {
+            stop.Cancel();
+            await Should.ThrowAsync<OperationCanceledException>(() => worker);
+        }
+    }
+
     private static byte[] Id(byte value)
     {
         var id = new byte[32];

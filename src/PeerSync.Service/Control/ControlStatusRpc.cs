@@ -89,7 +89,8 @@ internal sealed partial class ControlStatusRpc(ControlStatusRuntime runtime, Con
         Guid session = Guid.NewGuid(); Authorize(context, session);
         try
         {
-            var folders = runtime.RequireFolderHost().ListFolders();
+            var host = runtime.RequireFolderHost();
+            var folders = host.ListFolders();
             diagnostics?.TryWrite(new("control.folders_listed", "control") { SessionId = session, ItemsVisited = folders.Count });
             return Task.FromResult(new Wire.ListFoldersResponse
             {
@@ -97,6 +98,7 @@ internal sealed partial class ControlStatusRpc(ControlStatusRuntime runtime, Con
                 {
                     FolderId = Convert.ToHexString(folder.Id), Path = folder.Path,
                     Access = folder.Access.ToString(), Paused = folder.Paused,
+                    Unavailable = !folder.Paused && host.FindRuntime(folder.Id) is null,
                 }) },
             });
         }
@@ -246,6 +248,7 @@ internal sealed partial class ControlStatusRpc(ControlStatusRuntime runtime, Con
     {
         RpcException rpc => rpc,
         ControlRuntimeUnavailableException => new(new(StatusCode.Unavailable, "Folder management is unavailable.")),
+        InstalledFolderHost.ActiveFolderLimitException => new(new(StatusCode.ResourceExhausted, error.Message)),
         InstalledFolderHost.FolderAlreadyRegisteredException => new(new(StatusCode.AlreadyExists, "Folder path is already registered.")),
         KeyNotFoundException => new(new(StatusCode.NotFound, "Folder was not found.")),
         ArgumentException or FormatException or ValidationException => new(new(StatusCode.InvalidArgument, "Invalid folder request.")),

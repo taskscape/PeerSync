@@ -31,7 +31,15 @@ message IndexUpdate { bytes folder_id = 1; repeated peersync.records.SignedRecor
 message Availability { bytes folder_id = 1; string path = 2; bytes chunk_bitmap = 3; }
 message BlockRequest { bytes chunk_hash = 1; uint32 length = 2; }
 message BlockRequestBatch { bytes folder_id = 1; repeated BlockRequest requests = 2; }
-message BlockResponse { bytes chunk_hash = 1; oneof payload { bytes data = 2; BlockError error_code = 3; } }
+message BlockResponse {
+  bytes chunk_hash = 1;
+  oneof payload {
+    bytes data = 2;
+    BlockError error_code = 3;
+    // Negotiated only. Cumulative upload permits earned for this block, never a final response.
+    uint32 progress_bytes = 4;
+  }
+}
 message Ping { uint64 id = 1; }
 message Pong { uint64 id = 1; }
 message Close { CloseReason reason = 1; }

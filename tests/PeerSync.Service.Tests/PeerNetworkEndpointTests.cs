@@ -46,7 +46,7 @@ public sealed class PeerNetworkEndpointTests
             X509KeyStorageFlags.UserKeySet | X509KeyStorageFlags.Exportable);
         byte[] deviceId = PeerTls.DeviceId(certificate);
         Task<PeerNetworkRuntime> startup = PeerNetworkRuntime.StartAsync(certificate, deviceId,
-            () => [], new DeviceSettings { ListenPort = port, LanDiscovery = false },
+            () => [], new DeviceSettings { ListenPort = port, LanDiscovery = false, UsePortMapping = false, RendezvousServers = [] },
             new ControlStatusRuntime(), (_, _) => { }, journal, timeout.Token);
         try
         {
@@ -80,6 +80,25 @@ public sealed class PeerNetworkEndpointTests
             }
         }
         throw new IOException("No TCP listener port was also available for QUIC after 32 attempts.");
+    }
+
+    [Theory]
+    [InlineData(true, false)]
+    [InlineData(false, true)]
+    [InlineData(true, true)]
+    public void AnnouncementsOnlyIncludeBoundFamiliesAndReserveRoomForBoth(bool ipv4, bool ipv6)
+    {
+        IPAddress[] candidates =
+        [
+            IPAddress.Parse("192.0.2.1"), IPAddress.Parse("192.0.2.2"), IPAddress.Parse("192.0.2.3"),
+            IPAddress.Parse("192.0.2.4"), IPAddress.Parse("2001:db8::1"), IPAddress.Parse("::ffff:192.0.2.1")
+        ];
+        IPAddress[] selected = PeerNetworkRuntime.SelectLocalAddresses(candidates,
+            family => family == AddressFamily.InterNetwork ? ipv4 : ipv6).ToArray();
+        selected.Length.ShouldBeLessThanOrEqualTo(4);
+        selected.Any(ip => ip.AddressFamily == AddressFamily.InterNetwork).ShouldBe(ipv4);
+        selected.Any(ip => ip.AddressFamily == AddressFamily.InterNetworkV6).ShouldBe(ipv6);
+        selected.Distinct().Count().ShouldBe(selected.Length);
     }
 
     [Theory]

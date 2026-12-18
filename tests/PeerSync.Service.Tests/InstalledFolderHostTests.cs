@@ -33,6 +33,31 @@ namespace PeerSync.Service.Tests;
 public sealed class InstalledFolderHostTests
 {
     [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task SingleListenerFailureCancelsSiblingAndReachesSupervisor(bool tcpFailed)
+    {
+        using var stop = CancellationTokenSource.CreateLinkedTokenSource(TestContext.Current.CancellationToken);
+        var failure = new IOException("listener failed");
+        bool drained = false;
+        Task Failing(CancellationToken _) => Task.FromException(failure);
+        async Task Listening(CancellationToken token)
+        {
+            try { await Task.Delay(Timeout.Infinite, token); }
+            finally { drained = true; }
+        }
+        Task supervision = PeerNetworkRuntime.SuperviseListenersAsync(tcpFailed ? Listening : Failing,
+            tcpFailed ? Failing : Listening, stop.Token);
+        try
+        {
+            var error = await Should.ThrowAsync<IOException>(() => supervision.WaitAsync(TimeSpan.FromSeconds(5), stop.Token));
+            error.ShouldBeSameAs(failure);
+            drained.ShouldBeTrue();
+        }
+        finally { stop.Cancel(); }
+    }
+
+    [Theory]
     [InlineData(false)]
     [InlineData(true)]
     public async Task FolderHandshakeTimeoutRejectsOnlyThePeerAndKeepsTheInstalledListenerAlive(bool stopDuringHandshake)
@@ -64,7 +89,7 @@ public sealed class InstalledFolderHostTests
             int port = ReservePeerPort();
             await using var network = await PeerNetworkRuntime.StartAsync(serverCertificate, serverId,
                 () => [host.ResolveFolder(Convert.ToHexString(keys.FolderId()))],
-                new DeviceSettings { ListenPort = port, LanDiscovery = false }, status, (_, _) => { }, journal, timeout.Token);
+                new DeviceSettings { ListenPort = port, LanDiscovery = false, UsePortMapping = false, RendezvousServers = [] }, status, (_, _) => { }, journal, timeout.Token);
             var entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
             QuicPeerOptions ClientOptions(bool stall) => new()
             {
@@ -74,7 +99,8 @@ public sealed class InstalledFolderHostTests
                     _ => new HandshakeTestHandler(clientId, stall ? entered : null, stall ? release.Task : Task.CompletedTask))],
                 RequestTimeout = TimeSpan.FromSeconds(50),
             };
-            var endpoint = new IPEndPoint(IPAddress.Loopback, port);
+            var endpoint = new IPEndPoint(stopDuringHandshake && Socket.OSSupportsIPv6
+                ? IPAddress.IPv6Loopback : IPAddress.Loopback, port);
             Task<QuicPeerSession> stalled = QuicPeerSession.ConnectAsync(endpoint, ClientOptions(stall: true),
                 cancellationToken: timeout.Token).AsTask();
             try
@@ -114,6 +140,7 @@ public sealed class InstalledFolderHostTests
             entered?.TrySetResult();
             await release.WaitAsync(cancellationToken);
             return new Hello { ProtocolVersion = 1, DeviceId = ByteString.CopyFrom(device),
+                Nonce = ByteString.CopyFrom(RandomNumberGenerator.GetBytes(32)),
                 UtcTicks = DateTime.UtcNow.Ticks, Response = true, RequestId = hello.RequestId };
         }
         public ValueTask<long> ReadIndexTargetAsync(CancellationToken cancellationToken) => ValueTask.FromResult(0L);
@@ -122,6 +149,133 @@ public sealed class InstalledFolderHostTests
         public ValueTask<ReadOnlyMemory<byte>> ReadBlockAsync(ReadOnlyMemory<byte> hash, int length, CancellationToken cancellationToken)
             => throw new NotSupportedException();
         public ValueTask DisposeAsync() => ValueTask.CompletedTask;
+    }
+
+    private sealed class RouteClock : TimeProvider
+    {
+        internal int Hours;
+        public override DateTimeOffset GetUtcNow() => DateTimeOffset.UtcNow.AddHours(Volatile.Read(ref Hours));
+    }
+
+    [Fact]
+    public async Task LastRouteExpiryRetiresWorkerAndFreshDiscoveryRestartsIt()
+    {
+        using var lifetime = CancellationTokenSource.CreateLinkedTokenSource(TestContext.Current.CancellationToken);
+        lifetime.CancelAfter(TimeSpan.FromSeconds(55));
+        using var cert = CreateDeviceCertificate();
+        var clock = new RouteClock();
+        string root = Path.Combine(Path.GetTempPath(), "PeerSync-ServiceRoutes-" + Guid.NewGuid().ToString("N"));
+        try
+        {
+            using var journal = new DiagnosticJournal(root, "service_test");
+            int retries = 0;
+            var attempted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var expired = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            journal.EntryWritten += (entry, _) =>
+            {
+                if (entry.Event == "connection.reconnect_failed")
+                {
+                    if (expired.Task.IsCompleted) Interlocked.Increment(ref retries);
+                    attempted.TrySetResult();
+                }
+                if (entry.Event == "service.peer_endpoint_expired") expired.TrySetResult();
+            };
+            var settings = new DeviceSettings { ListenPort = ReservePeerPort(), LanDiscovery = false,
+                UsePortMapping = false, RendezvousServers = [], UseRelay = false };
+            await using var network = await PeerNetworkRuntime.StartAsync(cert, PeerTls.DeviceId(cert), () => [],
+                settings, new ControlStatusRuntime(), (_, _) => { }, journal, lifetime.Token, clock);
+            byte[] peer = RandomNumberGenerator.GetBytes(32);
+            var target = new IPEndPoint(IPAddress.Loopback, ReservePeerPort());
+            network.SetPeerEndpointsForTest(peer, [(target, ConnectionSource.Lan)]);
+            await attempted.Task.WaitAsync(lifetime.Token);
+            Volatile.Write(ref clock.Hours, 1);
+            await expired.Task.WaitAsync(lifetime.Token);
+            for (int i = 0; i < 32; i++) network.SetPeerEndpointsForTest(RandomNumberGenerator.GetBytes(32), []);
+            while (network.MaintainerCount > 0) await Task.Delay(50, lifetime.Token);
+            retries.ShouldBe(0);
+            network.SetPeerEndpointsForTest(peer, [(target, ConnectionSource.Lan)]);
+            network.MaintainerCount.ShouldBe(1);
+        }
+        finally { await DeleteTemporaryRootAsync(root); }
+    }
+
+    [Fact]
+    public async Task OversizedConfigurationStartsAtCapacityAndRecoversAfterPausingOneFolder()
+    {
+        var token = TestContext.Current.CancellationToken;
+        string folder = Path.Combine(Path.GetTempPath(), "PeerSync-ServiceCapacity-" + Guid.NewGuid().ToString("N"));
+        const int limit = PeerSync.Protocol.Validation.MessageValidator.MaximumAnnouncedFolders;
+        try
+        {
+            Directory.CreateDirectory(folder);
+            string statePath = Path.Combine(folder, "state.db");
+            using var id = WindowsIdentity.GetCurrent();
+            string sid = id.User!.Value;
+            await using (var state = await StateStore.OpenAsync(statePath, cancellationToken: token))
+                for (int i = 0; i <= limit; i++)
+                {
+                    using var keys = FolderKeys.CreateNew();
+                    string path = Directory.CreateDirectory(Path.Combine(folder, $"share-{i}")).FullName;
+                    await state.RegisterFolderAsync(keys, path, new FolderSettings { UseLan = false, UseTracker = false },
+                        sid, cancellationToken: token);
+                }
+            using var cert = CreateDeviceCertificate();
+            var settings = new DeviceSettings { ListenPort = ReservePeerPort(), LanDiscovery = false,
+                UsePortMapping = false, RendezvousServers = [], UseRelay = false };
+            await using var host = await InstalledFolderHost.StartForTestWithNetworkAsync(statePath, PeerTls.DeviceId(cert),
+                sid, cert, settings, new ControlStatusRuntime(), cancellationToken: token);
+            var all = host.ListFolders();
+            all.Count.ShouldBe(limit + 1);
+            var skipped = all.Single(d => host.FindRuntime(d.Id) is null);
+            string pending = Convert.ToHexString(skipped.Id);
+            await Should.ThrowAsync<InstalledFolderHost.ActiveFolderLimitException>(() => host.ResumeFolderAsync(pending, sid, token));
+            using var extra = FolderKeys.CreateNew();
+            string next = Directory.CreateDirectory(Path.Combine(folder, "next")).FullName;
+            await Should.ThrowAsync<InstalledFolderHost.ActiveFolderLimitException>(() => host.AddFolderAsync(extra, next, sid, token));
+            host.ListFolders().Count.ShouldBe(limit + 1);
+            Directory.EnumerateFileSystemEntries(next).ShouldBeEmpty();
+            await host.PauseFolderAsync(Convert.ToHexString(all.First(d => host.FindRuntime(d.Id) is not null).Id), sid, token);
+            await host.ResumeFolderAsync(pending, sid, token);
+            host.FindRuntime(skipped.Id).ShouldNotBeNull();
+        }
+        finally { await DeleteTemporaryRootAsync(folder); }
+    }
+
+    [Fact]
+    public async Task AddingPausingAndResumingFirstLanFolderUpdatesDiscoveryImmediately()
+    {
+        var token = TestContext.Current.CancellationToken;
+        string folder = Path.Combine(Path.GetTempPath(), "PeerSync-ServiceLan-" + Guid.NewGuid().ToString("N"));
+        try
+        {
+            string statePath = Path.Combine(folder, "state.db");
+            string first = Directory.CreateDirectory(Path.Combine(folder, "first")).FullName;
+            string second = Directory.CreateDirectory(Path.Combine(folder, "second")).FullName;
+            using var id = WindowsIdentity.GetCurrent();
+            using var keys = FolderKeys.CreateNew();
+            string sid = id.User!.Value;
+            await using (var store = await StateStore.OpenAsync(statePath, cancellationToken: token))
+                await store.RegisterFolderAsync(keys, first, new FolderSettings { UseLan = false, UseTracker = false,
+                    UseRelay = false }, sid, cancellationToken: token);
+            using var cert = CreateDeviceCertificate();
+            var settings = new DeviceSettings { ListenPort = ReservePeerPort(), LanDiscovery = true,
+                UsePortMapping = false, RendezvousServers = [], UseRelay = false, SendDiagnosticsToAzure = false };
+            await using var host = await InstalledFolderHost.StartForTestWithNetworkAsync(statePath, PeerTls.DeviceId(cert),
+                sid, cert, settings, new ControlStatusRuntime(), cancellationToken: token);
+            var network = host.NetworkForTest!;
+            network.LoopbackDiscoveryOnly = true;
+            network.HasLanDiscovery.ShouldBeFalse();
+            var added = await host.AddFolderAsync(FolderKeys.CreateNew(), second, sid, token);
+            network.HasLanDiscovery.ShouldBeTrue();
+            string selector = Convert.ToHexString(added.Id);
+            await host.PauseFolderAsync(selector, sid, token);
+            network.HasLanDiscovery.ShouldBeFalse();
+            await host.ResumeFolderAsync(selector, sid, token);
+            network.HasLanDiscovery.ShouldBeTrue();
+            await host.RemoveFolderAsync(selector, sid, token);
+            network.HasLanDiscovery.ShouldBeFalse();
+        }
+        finally { await DeleteTemporaryRootAsync(folder); }
     }
 
     [Fact]
@@ -168,10 +322,10 @@ public sealed class InstalledFolderHostTests
 
             var leftStatus = new ControlStatusRuntime(); var rightStatus = new ControlStatusRuntime();
             await using var left = await InstalledFolderHost.StartForTestWithNetworkAsync(leftState, leftId, actorSid,
-                leftCertificate, new DeviceSettings { ListenPort = leftPort, LanDiscovery = false },
+                leftCertificate, new DeviceSettings { ListenPort = leftPort, LanDiscovery = false, UsePortMapping = false, RendezvousServers = [] },
                 leftStatus, cancellationToken: timeout.Token);
             await using var right = await InstalledFolderHost.StartForTestWithNetworkAsync(rightState, rightId, actorSid,
-                rightCertificate, new DeviceSettings { ListenPort = rightPort, LanDiscovery = false },
+                rightCertificate, new DeviceSettings { ListenPort = rightPort, LanDiscovery = false, UsePortMapping = false, RendezvousServers = [] },
                 rightStatus, cancellationToken: timeout.Token);
 
             await left.ConnectToPeerForTestAsync(new IPEndPoint(IPAddress.Loopback, rightPort), timeout.Token);
@@ -236,10 +390,10 @@ public sealed class InstalledFolderHostTests
             int leftPort = ReservePeerPort(), rightPort = ReservePeerPort();
             var leftStatus = new ControlStatusRuntime(); var rightStatus = new ControlStatusRuntime();
             await using var left = await InstalledFolderHost.StartForTestWithNetworkAsync(leftState, leftId, actorSid,
-                leftCertificate, new DeviceSettings { ListenPort = leftPort, LanDiscovery = false },
+                leftCertificate, new DeviceSettings { ListenPort = leftPort, LanDiscovery = false, UsePortMapping = false, RendezvousServers = [] },
                 leftStatus, cancellationToken: timeout.Token);
             await using var right = await InstalledFolderHost.StartForTestWithNetworkAsync(rightState, rightId, actorSid,
-                rightCertificate, new DeviceSettings { ListenPort = rightPort, LanDiscovery = false },
+                rightCertificate, new DeviceSettings { ListenPort = rightPort, LanDiscovery = false, UsePortMapping = false, RendezvousServers = [] },
                 rightStatus, cancellationToken: timeout.Token);
 
             await left.ConnectToPeerForTestAsync(new IPEndPoint(IPAddress.Loopback, rightPort), timeout.Token);
@@ -305,10 +459,10 @@ public sealed class InstalledFolderHostTests
             using var leftJournal = new DiagnosticJournal(Path.Combine(root, "left-logs"), "service_test", debugEnabled: true);
             using var rightJournal = new DiagnosticJournal(Path.Combine(root, "right-logs"), "service_test", debugEnabled: true);
             await using var left = await InstalledFolderHost.StartForTestWithNetworkAsync(leftState, leftId, actorSid,
-                leftCertificate, new PeerSync.Core.Settings.DeviceSettings { ListenPort = leftPort, LanDiscovery = false },
+                leftCertificate, new PeerSync.Core.Settings.DeviceSettings { ListenPort = leftPort, LanDiscovery = false, UsePortMapping = false, RendezvousServers = [] },
                 leftStatus, leftJournal, cancellationToken: timeout.Token);
             await using var right = await InstalledFolderHost.StartForTestWithNetworkAsync(rightState, rightId, actorSid,
-                rightCertificate, new PeerSync.Core.Settings.DeviceSettings { ListenPort = rightPort, LanDiscovery = false },
+                rightCertificate, new PeerSync.Core.Settings.DeviceSettings { ListenPort = rightPort, LanDiscovery = false, UsePortMapping = false, RendezvousServers = [] },
                 rightStatus, rightJournal, timeProvider: skewedClock, cancellationToken: timeout.Token);
 
             await AbortQuicHandshakeAsync(rightPort, leftCertificate, timeout.Token);
@@ -338,8 +492,10 @@ public sealed class InstalledFolderHostTests
         }
     }
 
-    [Fact]
-    public async Task InstalledHostDialsPredefinedHostAddedWhileServiceIsRunning()
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task InstalledHostDialsPredefinedHostAddedWhileServiceIsRunning(bool resumeBeforeDial)
     {
         if (!System.Net.Quic.QuicListener.IsSupported) return;
         using var timeout = CancellationTokenSource.CreateLinkedTokenSource(TestContext.Current.CancellationToken);
@@ -365,19 +521,53 @@ public sealed class InstalledFolderHostTests
             await PrepareNodeAsync(rightState, rightData, rightShare, actorSid, keys, leftId, timeout.Token);
 
             var leftStatus = new ControlStatusRuntime(); var rightStatus = new ControlStatusRuntime();
+            var clock = new RouteClock();
+            using var journal = new DiagnosticJournal(Path.Combine(root, "logs"), "service_test", debugEnabled: true);
+            var started = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var recovered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var expired = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            int resets = 0;
+            journal.EntryWritten += (entry, _) =>
+            {
+                if (entry.Event == "service.network_recovery_started") started.TrySetResult();
+                if (entry.Event == "service.network_recovery_complete") recovered.TrySetResult();
+                if (entry.Event == "service.peer_endpoint_expired") expired.TrySetResult();
+                if (entry.Event == "service.peer_session_reset") Interlocked.Increment(ref resets);
+            };
             await using var left = await InstalledFolderHost.StartForTestWithNetworkAsync(leftState, leftId, actorSid,
-                leftCertificate, new PeerSync.Core.Settings.DeviceSettings { ListenPort = leftPort, LanDiscovery = false },
-                leftStatus, cancellationToken: timeout.Token);
+                leftCertificate, new PeerSync.Core.Settings.DeviceSettings { ListenPort = leftPort, LanDiscovery = false, UsePortMapping = false, RendezvousServers = [] },
+                leftStatus, journal, clock, timeout.Token);
             await using var right = await InstalledFolderHost.StartForTestWithNetworkAsync(rightState, rightId, actorSid,
-                rightCertificate, new PeerSync.Core.Settings.DeviceSettings { ListenPort = rightPort, LanDiscovery = false },
-                rightStatus, cancellationToken: timeout.Token);
+                rightCertificate, new PeerSync.Core.Settings.DeviceSettings { ListenPort = rightPort, LanDiscovery = false, UsePortMapping = false, RendezvousServers = [] },
+                rightStatus, timeProvider: clock, cancellationToken: timeout.Token);
 
+            if (resumeBeforeDial)
+            {
+                leftStatus.NotifyResumed();
+                await started.Task.WaitAsync(timeout.Token);
+            }
             await left.SetPredefinedHostsAsync(leftShare, [$"127.0.0.1:{rightPort}"], actorSid, timeout.Token);
             string received = Path.Combine(rightShare, "predefined.txt");
             await UntilAsync(() => FileMatches(received, content)
                 && leftStatus.ReadStatus().ProductionSyncAvailable
                 && rightStatus.ReadStatus().ProductionSyncAvailable, timeout.Token);
 
+            if (resumeBeforeDial)
+            {
+                await recovered.Task.WaitAsync(timeout.Token);
+                Volatile.Read(ref resets).ShouldBe(0);
+            }
+            else
+            {
+                Volatile.Write(ref clock.Hours, 1);
+                File.WriteAllText(Path.Combine(leftShare, "after-resume.txt"), content);
+                leftStatus.NotifyResumed();
+                await recovered.Task.WaitAsync(timeout.Token);
+                await expired.Task.WaitAsync(timeout.Token);
+                timeout.CancelAfter(TimeSpan.FromSeconds(12));
+                await UntilAsync(() => FileMatches(Path.Combine(rightShare, "after-resume.txt"), content)
+                    && leftStatus.ReadStatus().ProductionSyncAvailable, timeout.Token);
+            }
             await left.DisposeAsync();
             await using var state = await StateStore.OpenAsync(leftState, cancellationToken: timeout.Token);
             state.ListFolders().Single().Settings.PredefinedHosts.ShouldBe([$"127.0.0.1:{rightPort}"]);
@@ -416,10 +606,10 @@ public sealed class InstalledFolderHostTests
 
             var leftStatus = new ControlStatusRuntime(); var rightStatus = new ControlStatusRuntime();
             await using var left = await InstalledFolderHost.StartForTestWithNetworkAsync(leftState, leftId, actorSid,
-                leftCertificate, new DeviceSettings { ListenPort = leftPort, LanDiscovery = false },
+                leftCertificate, new DeviceSettings { ListenPort = leftPort, LanDiscovery = false, UsePortMapping = false, RendezvousServers = [] },
                 leftStatus, cancellationToken: timeout.Token);
             await using var right = await InstalledFolderHost.StartForTestWithNetworkAsync(rightState, rightId, actorSid,
-                rightCertificate, new DeviceSettings { ListenPort = rightPort, LanDiscovery = false },
+                rightCertificate, new DeviceSettings { ListenPort = rightPort, LanDiscovery = false, UsePortMapping = false, RendezvousServers = [] },
                 rightStatus, cancellationToken: timeout.Token);
 
             left.SetPeerEndpointsForTest(rightId,
@@ -437,17 +627,19 @@ public sealed class InstalledFolderHostTests
         }
     }
 
-    [Fact]
-    public async Task InstalledNetworkRuntimeAuthenticatesAndSynchronizesAnApprovedPeer()
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task InstalledNetworkRuntimeAuthenticatesAndSynchronizesAnApprovedPeer(bool slowUpload)
     {
         if (!System.Net.Quic.QuicListener.IsSupported) return;
         using var timeout = CancellationTokenSource.CreateLinkedTokenSource(TestContext.Current.CancellationToken);
-        timeout.CancelAfter(TimeSpan.FromSeconds(50));
+        timeout.CancelAfter(TimeSpan.FromSeconds(slowUpload ? 145 : 65));
         string root = Path.Combine(Path.GetTempPath(), "PeerSync-ServicePeer-" + Guid.NewGuid().ToString("N"));
         string leftData = Path.Combine(root, "left", "data"), rightData = Path.Combine(root, "right", "data");
         string leftShare = Path.Combine(root, "left", "share"), rightShare = Path.Combine(root, "right", "share");
         string content = "service-hosted authenticated transfer";
-        byte[] largeContent = new byte[512 * 1024]; new Random(4127).NextBytes(largeContent);
+        byte[] largeContent = new byte[(slowUpload ? 1024 : 512) * 1024]; new Random(4127).NextBytes(largeContent);
         Directory.CreateDirectory(leftData); Directory.CreateDirectory(rightData);
         Directory.CreateDirectory(leftShare); Directory.CreateDirectory(rightShare);
         File.WriteAllText(Path.Combine(leftShare, "hello.txt"), content);
@@ -470,14 +662,16 @@ public sealed class InstalledFolderHostTests
             using var leftJournal = new DiagnosticJournal(leftLogs, "service_test", debugEnabled: true);
             using var rightJournal = new DiagnosticJournal(rightLogs, "service_test", debugEnabled: true);
             await using var left = await InstalledFolderHost.StartForTestWithNetworkAsync(leftState, leftId, actorSid,
-                leftCertificate, new PeerSync.Core.Settings.DeviceSettings { ListenPort = leftPort, LanDiscovery = false },
+                leftCertificate, new DeviceSettings { ListenPort = leftPort, LanDiscovery = false, UsePortMapping = false,
+                    RendezvousServers = [], LimitLanTraffic = slowUpload, UploadLimitBytesPerSec = 32 * 1024 },
                 leftStatus, leftJournal, cancellationToken: timeout.Token);
             await using var right = await InstalledFolderHost.StartForTestWithNetworkAsync(rightState, rightId, actorSid,
-                rightCertificate, new PeerSync.Core.Settings.DeviceSettings
-                { ListenPort = rightPort, LanDiscovery = false, DownloadLimitBytesPerSec = 128 * 1024 },
+                rightCertificate, new DeviceSettings
+                { ListenPort = rightPort, LanDiscovery = false, UsePortMapping = false, RendezvousServers = [], LimitLanTraffic = true, DownloadLimitBytesPerSec = 128 * 1024 },
                 rightStatus, rightJournal, cancellationToken: timeout.Token);
 
-            try { await left.ConnectToPeerOverTcpForTestAsync(new IPEndPoint(IPAddress.Loopback, rightPort), timeout.Token); }
+            try { await left.ConnectToPeerOverTcpForTestAsync(new IPEndPoint(
+                !slowUpload && Socket.OSSupportsIPv6 ? IPAddress.IPv6Loopback : IPAddress.Loopback, rightPort), timeout.Token); }
             catch (Exception error)
             {
                 string leftFailureLog = File.Exists(Path.Combine(leftLogs, "debug.jsonl")) ? ReadDiagnosticLog(Path.Combine(leftLogs, "debug.jsonl")) : "";
@@ -513,6 +707,7 @@ public sealed class InstalledFolderHostTests
             rightLog.ShouldContain("transfer.download_rate_limited");
             Guid[] limitedSessions = EventSessions(rightLog, "transfer.download_rate_limited");
             string leftLog = ReadDiagnosticLog(Path.Combine(leftLogs, "debug.jsonl"));
+            leftLog.Contains("transfer.upload_rate_limited", StringComparison.Ordinal).ShouldBe(slowUpload);
             Guid[] leftSyncSessions = EventSessions(leftLog, "service.folder_sync_pass");
             Guid[] rightSyncSessions = EventSessions(rightLog, "service.folder_sync_pass");
             leftSyncSessions.Intersect(rightSyncSessions).ShouldNotBeEmpty(

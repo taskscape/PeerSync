@@ -174,9 +174,14 @@ public sealed class ConnectionManager : IAsyncDisposable
         return TryGetActive(Convert.ToHexString(remoteDeviceId), out session);
     }
 
-    public async Task MaintainConnectionAsync(ReadOnlyMemory<byte> expectedRemoteDeviceId,
+    public Task MaintainConnectionAsync(ReadOnlyMemory<byte> expectedRemoteDeviceId,
         Func<CancellationToken, ValueTask<IReadOnlyList<ConnectionCandidate>>> getCandidates,
         CancellationToken cancellationToken = default)
+        => MaintainConnectionAsync(expectedRemoteDeviceId, getCandidates, null, cancellationToken);
+
+    internal async Task MaintainConnectionAsync(ReadOnlyMemory<byte> expectedRemoteDeviceId,
+        Func<CancellationToken, ValueTask<IReadOnlyList<ConnectionCandidate>>> getCandidates,
+        SemaphoreSlim? routeChanged, CancellationToken cancellationToken)
     {
         ArgumentNullException.ThrowIfNull(getCandidates);
         ValidateRemoteId(expectedRemoteDeviceId.Span);
@@ -191,6 +196,15 @@ public sealed class ConnectionManager : IAsyncDisposable
                 if (!TryGetConnected(expectedRemoteDeviceId.Span, out var current) || current is null)
                 {
                     IReadOnlyList<ConnectionCandidate> candidates = await getCandidates(cancellationToken).ConfigureAwait(false);
+                    if (candidates.Count == 0 && routeChanged is not null)
+                    {
+                        // Discovery owns this maintainer. Allow a brief handover
+                        // between routes, then let discovery recreate it.
+                        if (!await routeChanged.WaitAsync(TimeSpan.FromSeconds(2), cancellationToken).ConfigureAwait(false))
+                            return;
+                        failures = 0;
+                        continue;
+                    }
                     current = await ConnectAsync(expectedRemoteDeviceId, candidates, cancellationToken).ConfigureAwait(false);
                 }
                 failures = 0;
@@ -212,7 +226,8 @@ public sealed class ConnectionManager : IAsyncDisposable
 
             TimeSpan backoff = BackoffForFailure(failures);
             failures = Math.Min(failures + 1, 31);
-            await delay(backoff, cancellationToken).ConfigureAwait(false);
+            if (routeChanged is null) await delay(backoff, cancellationToken).ConfigureAwait(false);
+            else if (await routeChanged.WaitAsync(backoff, cancellationToken).ConfigureAwait(false)) failures = 0;
         }
     }
 

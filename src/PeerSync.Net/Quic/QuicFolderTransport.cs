@@ -16,12 +16,11 @@ using PeerSync.Protocol.Wire;
 
 namespace PeerSync.Net.Quic;
 
-/// <summary>One authenticated folder's correlated index stream and bounded block-stream pool.</summary>
+/// <summary>One authenticated folder's index stream and access to the session's block streams.</summary>
 internal sealed class QuicFolderTransport : IPeerTransport, IPeerSessionIdentity, IPeerIndexPushTransport
 {
     private const int MaximumOutstandingRequests = 64;
     private readonly QuicPeerSession owner;
-    private readonly QuicConnection connection;
     private readonly PeerFrameStream index;
     private readonly PeerAuthenticationContext authentication;
     private readonly AuthenticatedFolder folder;
@@ -31,8 +30,6 @@ internal sealed class QuicFolderTransport : IPeerTransport, IPeerSessionIdentity
     { SingleReader = false, SingleWriter = false, FullMode = BoundedChannelFullMode.DropOldest, AllowSynchronousContinuations = false });
     private readonly SemaphoreSlim blockSlots;
     private readonly TimeSpan requestTimeout;
-    private readonly ConcurrentQueue<PeerFrameStream> availableBlockStreams = new();
-    private readonly ConcurrentDictionary<PeerFrameStream, byte> allBlockStreams = new();
     private readonly CancellationTokenSource lifetime = new();
     private readonly ConcurrentDictionary<ulong, TaskCompletionSource<IMessage>> pending = new();
     private readonly ConcurrentDictionary<ulong, byte> abandoned = new();
@@ -43,16 +40,18 @@ internal sealed class QuicFolderTransport : IPeerTransport, IPeerSessionIdentity
     private int inboundId;
     private int disposed;
 
-    internal QuicFolderTransport(QuicPeerSession owner, QuicConnection connection, QuicStream indexStream,
+    internal QuicFolderTransport(QuicPeerSession owner, QuicStream indexStream,
         PeerAuthenticationContext authentication, AuthenticatedFolder folder, SemaphoreSlim blockSlots, TimeSpan requestTimeout)
     {
-        this.owner = owner; this.connection = connection; index = new(indexStream);
+        this.owner = owner; index = new(indexStream);
         this.authentication = authentication; this.folder = folder;
         this.blockSlots = blockSlots;
         this.requestTimeout = requestTimeout;
         reader = ReadLoopAsync();
     }
 
+    public bool IsLan => owner.IsLan;
+    public bool ManagesBlockTimeouts => true;
     public byte[] RemoteDeviceId => authentication.RemoteDeviceId.ToArray();
     public Guid SessionId => authentication.SessionId;
     public ChannelReader<long> IndexTargets => indexTargets.Reader;
@@ -140,26 +139,16 @@ internal sealed class QuicFolderTransport : IPeerTransport, IPeerSessionIdentity
                 throw new ArgumentException("A block batch contains an invalid request.", nameof(requests));
         ObjectDisposedException.ThrowIf(Volatile.Read(ref disposed) != 0, this);
         using var linked = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, lifetime.Token);
-        linked.CancelAfter(requestTimeout);
-        try { await blockSlots.WaitAsync(linked.Token).ConfigureAwait(false); }
-        catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested && !lifetime.IsCancellationRequested)
-        {
-            var timeout = new TimeoutException("Timed out waiting for a QUIC block stream.");
-            owner.ReportTransportFailure(timeout); throw timeout;
-        }
+        if (!await blockSlots.WaitAsync(requestTimeout, linked.Token).ConfigureAwait(false))
+            throw new TimeoutException("Timed out waiting for a QUIC block stream.");
         PeerFrameStream? framed = null;
-        long started = System.Diagnostics.Stopwatch.GetTimestamp();
-        int requestedBytes = requests.Sum(item => item.Length);
-        owner.LogTransportEvent("transport.request_start", "quic_block", bytes: requestedBytes, items: requests.Count);
         try
         {
-            if (!availableBlockStreams.TryDequeue(out framed))
-            {
-                QuicStream stream = await connection.OpenOutboundStreamAsync(QuicStreamType.Bidirectional, linked.Token).ConfigureAwait(false);
-                framed = new PeerFrameStream(stream);
-                allBlockStreams.TryAdd(framed, 0);
-                owner.LogTransportEvent("transport.block_stream_opened", "quic_block", items: allBlockStreams.Count);
-            }
+            linked.CancelAfter(requestTimeout);
+            long started = System.Diagnostics.Stopwatch.GetTimestamp();
+            int requestedBytes = requests.Sum(item => item.Length);
+            owner.LogTransportEvent("transport.request_start", "quic_block", bytes: requestedBytes, items: requests.Count);
+            framed = await owner.RentBlockStreamAsync(folder, linked.Token).ConfigureAwait(false);
             var request = new BlockRequestBatch
             {
                 FolderId = ByteString.CopyFrom(folder.FolderId),
@@ -168,82 +157,51 @@ internal sealed class QuicFolderTransport : IPeerTransport, IPeerSessionIdentity
                 request.Requests.Add(new BlockRequest { ChunkHash = ByteString.CopyFrom(item.ChunkHash.Span), Length = (uint)item.Length });
             MessageValidator.Validate(request, folder.Keys);
             await framed.WriteAsync(request, linked.Token).ConfigureAwait(false);
-            var results = new PeerBlockResult[requests.Count];
-            for (int i = 0; i < requests.Count; i++)
-            {
-                ProtocolFrame? frame = await framed.ReadAsync(linked.Token).ConfigureAwait(false);
-                if (frame is null) throw new EndOfStreamException("Peer closed a block stream before completing its batch.");
-                if (WireMessageCodec.Decode(frame.Value) is not BlockResponse response) throw new ProtocolException(ProtocolError.UnknownMessageType);
-                MessageValidator.Validate(response);
-                if (!CryptographicOperations.FixedTimeEquals(response.ChunkHash.Span, requests[i].ChunkHash.Span))
-                    throw new InvalidDataException("Peer returned a block response out of request order.");
-                if (response.PayloadCase == BlockResponse.PayloadOneofCase.ErrorCode)
-                    results[i] = new(ReadOnlyMemory<byte>.Empty, response.ErrorCode);
-                else
-                {
-                    if (response.Data.Length != requests[i].Length) throw new InvalidDataException("Peer returned a block with the wrong length.");
-                    results[i] = new(response.Data.ToByteArray(), null);
-                }
-            }
+            PeerBlockResult[] results = await BlockTransfer.ReadBatchAsync(request, framed, null, linked, requestTimeout)
+                .ConfigureAwait(false);
             owner.LogTransportEvent("transport.request_complete", "quic_block", bytes: results.Where(item => item.ErrorCode is null).Sum(item => item.Data.Length),
                 items: requests.Count, elapsed: System.Diagnostics.Stopwatch.GetElapsedTime(started).TotalMilliseconds);
-            availableBlockStreams.Enqueue(framed); framed = null;
+            owner.ReturnBlockStream(folder, framed);
+            framed = null;
             return results;
         }
         catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested && !lifetime.IsCancellationRequested)
         {
-            if (framed is not null)
-            {
-                allBlockStreams.TryRemove(framed, out _);
-                try { await framed.DisposeAsync().ConfigureAwait(false); } catch { }
-            }
             var timeout = new TimeoutException("QUIC block request timed out.");
             owner.ReportTransportFailure(timeout); throw timeout;
         }
-        catch
+        finally
         {
             if (framed is not null)
-            {
-                allBlockStreams.TryRemove(framed, out _);
                 try { await framed.DisposeAsync().ConfigureAwait(false); } catch { }
-            }
-            throw;
+            blockSlots.Release();
         }
-        finally { blockSlots.Release(); }
     }
 
-    internal async ValueTask ServeBlockStreamAsync(PeerFrameStream framed, BlockRequestBatch request, CancellationToken token)
+    internal async ValueTask ServeBlockBatchAsync(PeerFrameStream framed, BlockRequestBatch request, CancellationToken token)
     {
-        while (true)
+        MessageValidator.Validate(request, folder.Keys);
+        foreach (BlockRequest item in request.Requests)
         {
-            MessageValidator.Validate(request, folder.Keys);
-            // A stream stays assigned to this authenticated folder and is reused for later batches.
-            foreach (BlockRequest item in request.Requests)
+            var response = new BlockResponse { ChunkHash = item.ChunkHash };
+            try
             {
-                var response = new BlockResponse { ChunkHash = item.ChunkHash };
-                try
-                {
-                    ReadOnlyMemory<byte> bytes = await folder.Handler.ReadBlockAsync(item.ChunkHash.Memory, checked((int)item.Length), token).ConfigureAwait(false);
-                    var frozen = bytes.ToArray();
-                    if (frozen.Length != item.Length || !CryptographicOperations.FixedTimeEquals(
-                        Blake3.Hasher.Hash(frozen).AsSpan(), item.ChunkHash.Span))
-                        throw new InvalidDataException("Authenticated block handler returned invalid bytes.");
-                    response.Data = ByteString.CopyFrom(frozen);
-                }
-                catch (OperationCanceledException) when (token.IsCancellationRequested) { throw; }
-                catch (Exception error)
-                {
-                    response.ErrorCode = MapBlockError(error);
-                    owner.LogTransportEvent("transport.block_request_unavailable", "quic_block", DiagnosticLevel.Warning,
-                        errorCode: response.ErrorCode.ToString());
-                }
-                MessageValidator.Validate(response);
-                await framed.WriteAsync(response, token).ConfigureAwait(false);
+                ReadOnlyMemory<byte> bytes = await BlockTransfer.ReadSourceAsync(folder.Handler, item, framed, owner.RemoteCapabilities, token).ConfigureAwait(false);
+                var frozen = bytes.ToArray();
+                if (frozen.Length != item.Length || !CryptographicOperations.FixedTimeEquals(
+                    Blake3.Hasher.Hash(frozen).AsSpan(), item.ChunkHash.Span))
+                    throw new InvalidDataException("Authenticated block handler returned invalid bytes.");
+                response.Data = ByteString.CopyFrom(frozen);
             }
-            ProtocolFrame? frame = await framed.ReadAsync(token).ConfigureAwait(false);
-            if (frame is null) return;
-            if (WireMessageCodec.Decode(frame.Value) is not BlockRequestBatch nextRequest) throw new ProtocolException(ProtocolError.UnknownMessageType);
-            request = nextRequest;
+            catch (OperationCanceledException) when (token.IsCancellationRequested) { throw; }
+            catch (Exception error)
+            {
+                response.ErrorCode = MapBlockError(error);
+                owner.LogTransportEvent("transport.block_request_unavailable", "quic_block", DiagnosticLevel.Warning,
+                    errorCode: response.ErrorCode.ToString());
+            }
+            MessageValidator.Validate(response);
+            await framed.WriteAsync(response, token).ConfigureAwait(false);
         }
     }
 
@@ -254,16 +212,6 @@ internal sealed class QuicFolderTransport : IPeerTransport, IPeerSessionIdentity
         TimeoutException => BlockError.Busy,
         _ => BlockError.Unavailable,
     };
-
-    private async ValueTask DisposeBlockStreamsAsync()
-    {
-        while (availableBlockStreams.TryDequeue(out _)) { }
-        foreach (PeerFrameStream stream in allBlockStreams.Keys)
-        {
-            if (!allBlockStreams.TryRemove(stream, out _)) continue;
-            try { await stream.DisposeAsync().ConfigureAwait(false); } catch { }
-        }
-    }
 
     private async Task<IMessage> SendRequestAsync(IMessage message, ulong id, CancellationToken token)
     {
@@ -445,7 +393,6 @@ internal sealed class QuicFolderTransport : IPeerTransport, IPeerSessionIdentity
         indexTargets.Writer.TryComplete();
         foreach (var request in pending.Values) request.TrySetCanceled(lifetime.Token);
         abandoned.Clear();
-        await DisposeBlockStreamsAsync().ConfigureAwait(false);
         try { await index.DisposeAsync().ConfigureAwait(false); } catch { }
         try { await reader.ConfigureAwait(false); } catch { }
         try { await Task.WhenAll(inbound.Values).ConfigureAwait(false); } catch { }

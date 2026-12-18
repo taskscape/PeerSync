@@ -11,7 +11,19 @@ internal sealed class PeerFrameStream(Stream stream) : IAsyncDisposable
 {
     private readonly PipeReader reader = PipeReader.Create(stream, new(leaveOpen: true));
     private readonly SemaphoreSlim writes = new(1);
+    // Only the active ordered block reader owns this callback. Unrelated control
+    // messages (including pings) must never keep a stalled block alive.
+    internal volatile Action? BlockBytesReceived;
     internal Stream Stream { get; } = stream;
+
+    internal async ValueTask<bool> WaitForDataAsync(CancellationToken token)
+    {
+        var result = await reader.ReadAsync(token).ConfigureAwait(false);
+        bool available = !result.Buffer.IsEmpty;
+        reader.AdvanceTo(result.Buffer.Start);
+        if (result.IsCanceled) throw new OperationCanceledException(token);
+        return available || !result.IsCompleted;
+    }
 
     internal async ValueTask<ProtocolFrame?> ReadAsync(CancellationToken token)
     {
@@ -27,6 +39,7 @@ internal sealed class PeerFrameStream(Stream stream) : IAsyncDisposable
                     examined = remaining.Start;
                     return new ProtocolFrame(frame.Type, new ReadOnlySequence<byte>(frame.Body.ToArray()));
                 }
+                if (BlockBytesReceived is { } notify && IsBlockBody(buffer)) notify();
                 if (result.IsCompleted)
                 {
                     if (!remaining.IsEmpty) throw new ProtocolException(ProtocolError.TruncatedFrame);
@@ -35,6 +48,14 @@ internal sealed class PeerFrameStream(Stream stream) : IAsyncDisposable
             }
             finally { reader.AdvanceTo(remaining.Start, examined); }
         }
+    }
+
+    private static bool IsBlockBody(ReadOnlySequence<byte> buffer)
+    {
+        var prefix = new SequenceReader<byte>(buffer);
+        while (prefix.TryRead(out byte value))
+            if ((value & 0x80) == 0) return prefix.TryRead(out byte type) && type == (byte)WireType.BlockResponse;
+        return false;
     }
 
     internal async ValueTask WriteAsync(IMessage message, CancellationToken token)

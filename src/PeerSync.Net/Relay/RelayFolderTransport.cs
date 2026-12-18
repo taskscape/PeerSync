@@ -20,6 +20,8 @@ internal sealed class RelayFolderTransport(RelayPeerProtocolSession owner, Authe
     private long lastPublished;
     private int disposed;
 
+    public bool ManagesBlockTimeouts => true;
+    public bool SupportsSpeculativeReads => false;
     public byte[] RemoteDeviceId => owner.RemoteDeviceId;
     public Guid SessionId => owner.SessionId;
     public ChannelReader<long> IndexTargets => indexTargets.Reader;

@@ -17,16 +17,18 @@ internal sealed class TcpFolderTransport : IPeerTransport, IPeerSessionIdentity,
 {
     private readonly TcpPeerProtocolSession owner;
     private readonly AuthenticatedFolder folder;
-    private readonly TimeSpan requestTimeout;
     private readonly SemaphoreSlim pushGate = new(1, 1);
     private readonly Channel<long> indexTargets = Channel.CreateBounded<long>(new BoundedChannelOptions(1)
     { SingleReader = false, SingleWriter = false, FullMode = BoundedChannelFullMode.DropOldest, AllowSynchronousContinuations = false });
     private long lastPublishedTarget;
     private int disposed;
 
-    internal TcpFolderTransport(TcpPeerProtocolSession owner, AuthenticatedFolder folder, TimeSpan requestTimeout)
-    { this.owner = owner; this.folder = folder; this.requestTimeout = requestTimeout; }
+    internal TcpFolderTransport(TcpPeerProtocolSession owner, AuthenticatedFolder folder)
+    { this.owner = owner; this.folder = folder; }
 
+    public bool IsLan => owner.IsLan;
+    public bool ManagesBlockTimeouts => true;
+    public bool SupportsSpeculativeReads => false;
     public byte[] RemoteDeviceId => owner.RemoteDeviceId;
     public Guid SessionId => owner.SessionId;
     public ChannelReader<long> IndexTargets => indexTargets.Reader;
@@ -85,9 +87,7 @@ internal sealed class TcpFolderTransport : IPeerTransport, IPeerSessionIdentity,
     {
         ArgumentNullException.ThrowIfNull(requests);
         ObjectDisposedException.ThrowIf(Volatile.Read(ref disposed) != 0, this);
-        using var timeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
-        timeout.CancelAfter(requestTimeout);
-        return await owner.ReadBlockBatchAsync(folder, requests, timeout.Token).ConfigureAwait(false);
+        return await owner.ReadBlockBatchAsync(folder, requests, cancellationToken).ConfigureAwait(false);
     }
 
     public async ValueTask PublishIndexTargetAsync(long highestSequence, CancellationToken cancellationToken = default)

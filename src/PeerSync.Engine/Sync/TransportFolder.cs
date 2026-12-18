@@ -1,5 +1,6 @@
 using System.Collections.Concurrent;
 using System.Security.Authentication;
+using System.Net.Sockets;
 using System.Security.Cryptography;
 using Google.Protobuf;
 using PeerSync.Core.Diagnostics;
@@ -29,6 +30,7 @@ public sealed class TransportFolder : IAsyncDisposable
     private readonly IgnoreMatcher ignore;
     private readonly Puller puller;
     private readonly TransferThrottle? uploadThrottle, downloadThrottle;
+    internal TransferPolicy? Policy { get => puller.Policy; set => puller.Policy = value; }
     private readonly ConcurrentDictionary<string, PeerFolderConnection> peers = new(StringComparer.Ordinal);
     private readonly ConcurrentDictionary<PeerFolderConnection, ConcurrentDictionary<string, ReplicaCoverage>> replicaCoverage = new();
     private readonly PeerClockStatusLedger clockStatuses = new();
@@ -87,6 +89,11 @@ public sealed class TransportFolder : IAsyncDisposable
     internal Task RecoverBeforeExternalScanAsync(CancellationToken cancellationToken = default)
     { RequireOpen(); return puller.RecoverBeforeExternalScanAsync(cancellationToken); }
     internal Scanner Scanner { get { RequireOpen(); return puller.Scanner; } }
+    internal event Action<TimeSpan> RetryScheduled
+    {
+        add => puller.RetryScheduled += value;
+        remove => puller.RetryScheduled -= value;
+    }
     public void RequestScan() { RequireOpen(); puller.RequestScan(); }
     internal void RequestWatcherScan(WatchBatch batch) { RequireOpen(); puller.RequestWatcherScan(batch); }
     internal void RecordIndexPush(string eventName, long targetSequence, Guid? sessionId = null, Exception? error = null)
@@ -153,14 +160,17 @@ public sealed class TransportFolder : IAsyncDisposable
             TransferScheduler.Lease? windowLease = null;
             try
             {
-                if (downloadThrottle is not null)
+                Policy?.RequireDownload(length);
+                if (downloadThrottle is not null && (Policy?.LimitRate(peer.IsLan) ?? true))
                 {
-                    TimeSpan waited = await downloadThrottle.AcquireAsync(length, token).ConfigureAwait(false);
+                    TimeSpan waited = await downloadThrottle.AcquireAsync(length, token,
+                        checkPolicy: () => Policy?.RequireDownload(length)).ConfigureAwait(false);
                     if (waited > TimeSpan.FromMilliseconds(10))
                         puller.RecordBlockRoute("transfer.download_rate_limited", 1, length, peer.SharedSessionId);
                 }
                 windowLease = await transferScheduler.AcquireAsync(Convert.ToHexString(peer.RemoteDeviceId), length, token).ConfigureAwait(false);
-                deadline.CancelAfter(TimeSpan.FromSeconds(30 + length / (256.0 * 1024)));
+                Policy?.RequireDownload(length);
+                if (!peer.ManagesBlockTimeouts) deadline.CancelAfter(TimeSpan.FromSeconds(30 + length / (256.0 * 1024)));
                 ReadOnlyMemory<byte> response = await peer.FetchAsync(hash, length, deadline.Token).ConfigureAwait(false);
                 deadline.Token.ThrowIfCancellationRequested();
                 if (response.Length != length || !CryptographicOperations.FixedTimeEquals(
@@ -174,8 +184,7 @@ public sealed class TransportFolder : IAsyncDisposable
                 return response.ToArray();
             }
             catch (OperationCanceledException) when (token.IsCancellationRequested) { throw; }
-            catch (Exception error) when (error is IOException or ObjectDisposedException or TimeoutException or CryptographicException or AuthenticationException
-                || error is OperationCanceledException && !token.IsCancellationRequested)
+            catch (Exception error) when (IsRouteFailure(error, token))
             {
                 if (error is PeerBlockException { ErrorCode: PeerSync.Protocol.Wire.BlockError.NotFound or PeerSync.Protocol.Wire.BlockError.Forbidden })
                     windowLease?.CompleteWithoutCongestion();
@@ -207,7 +216,7 @@ public sealed class TransportFolder : IAsyncDisposable
         var failures = new Exception?[requests.Count];
         var unresolved = Enumerable.Range(0, requests.Count).ToList();
         int fallbackStart = 0;
-        if (endgame && candidates.Length > 1)
+        if (endgame && candidates.Length > 1 && candidates[0].SupportsSpeculativeReads && candidates[1].SupportsSpeculativeReads)
         {
             fallbackStart = 2;
             PeerBlockRequest[] finalBatch = requests.ToArray();
@@ -238,8 +247,7 @@ public sealed class TransportFolder : IAsyncDisposable
                         if (unresolved.Count == 0)
                             puller.RecordBlockRoute("transfer.block_endgame_winner", 2, totalBytes, endgamePeers[completedIndex].SharedSessionId);
                     }
-                    catch (Exception error) when (error is IOException or ObjectDisposedException or TimeoutException or CryptographicException or AuthenticationException
-                        || error is OperationCanceledException && !token.IsCancellationRequested)
+                    catch (Exception error) when (IsRouteFailure(error, token))
                     {
                         foreach (int index in unresolved) failures[index] = error;
                     }
@@ -251,8 +259,11 @@ public sealed class TransportFolder : IAsyncDisposable
                 foreach (Task<IReadOnlyList<PeerBlockResult>> attempt in attempts)
                 {
                     try { await attempt.ConfigureAwait(false); }
-                    catch (Exception error) when (error is OperationCanceledException or IOException or ObjectDisposedException
-                        or TimeoutException or CryptographicException or AuthenticationException) { }
+                    catch (Exception error) when (IsRouteFailure(error, CancellationToken.None))
+                    {
+                        if (error is not OperationCanceledException)
+                            puller.RecordBlockRoute("transfer.block_peer_unavailable", 1, totalBytes, null, error);
+                    }
                 }
             }
             token.ThrowIfCancellationRequested();
@@ -281,8 +292,7 @@ public sealed class TransportFolder : IAsyncDisposable
                     puller.RecordBlockRoute("transfer.block_peer_failover", attempt, pending.Sum(item => item.Length), peer.SharedSessionId);
             }
             catch (OperationCanceledException) when (token.IsCancellationRequested) { throw; }
-            catch (Exception error) when (error is IOException or ObjectDisposedException or TimeoutException or CryptographicException or AuthenticationException
-                || error is OperationCanceledException && !token.IsCancellationRequested)
+            catch (Exception error) when (IsRouteFailure(error, token))
             {
                 foreach (int index in pendingIndexes) failures[index] = error;
                 unresolved = unresolved.ToList();
@@ -298,6 +308,11 @@ public sealed class TransportFolder : IAsyncDisposable
         }
         return CompleteBatch(results);
     }
+
+    private static bool IsRouteFailure(Exception error, CancellationToken token)
+        => error is IOException or InvalidDataException or SocketException or ObjectDisposedException or TimeoutException
+            or CryptographicException or AuthenticationException
+            || error is OperationCanceledException && !token.IsCancellationRequested;
 
     private PeerBlockResult[] CompleteBatch(PeerBlockResult?[] results)
     {
@@ -452,18 +467,21 @@ public sealed class TransportFolder : IAsyncDisposable
         TransferScheduler.Lease? lease = null;
         try
         {
-            if (downloadThrottle is not null)
+            Policy?.RequireDownload(bytes);
+            if (downloadThrottle is not null && (Policy?.LimitRate(peer.IsLan) ?? true))
             {
                 foreach (PeerBlockRequest item in requests)
                 {
-                    TimeSpan waited = await downloadThrottle.AcquireAsync(item.Length, token).ConfigureAwait(false);
+                    TimeSpan waited = await downloadThrottle.AcquireAsync(item.Length, token,
+                        checkPolicy: () => Policy?.RequireDownload(bytes)).ConfigureAwait(false);
                     if (waited > TimeSpan.FromMilliseconds(10))
                         puller.RecordBlockRoute("transfer.download_rate_limited", 1, item.Length, peer.SharedSessionId);
                 }
             }
             lease = await transferScheduler.AcquireAsync(Convert.ToHexString(peer.RemoteDeviceId), bytes, token).ConfigureAwait(false);
             using var deadline = CancellationTokenSource.CreateLinkedTokenSource(token);
-            deadline.CancelAfter(TimeSpan.FromSeconds(30 + bytes / (256.0 * 1024)));
+            Policy?.RequireDownload(bytes);
+            if (!peer.ManagesBlockTimeouts) deadline.CancelAfter(TimeSpan.FromSeconds(30 + bytes / (256.0 * 1024)));
             IReadOnlyList<PeerBlockResult> received = await peer.FetchBatchAsync(requests, deadline.Token).ConfigureAwait(false);
             if (received.Count != requests.Length) throw new InvalidDataException("Authenticated peer returned the wrong block batch size.");
             bool congestion = false, availabilityMiss = false;
@@ -552,6 +570,8 @@ public sealed class TransportFolder : IAsyncDisposable
 
     private sealed class Handler(TransportFolder folder, PeerIndexSession session) : IPeerRequestHandler
     {
+        private bool lan;
+        public void SetLanRoute(bool isLan) => lan = isLan;
         public ValueTask<Hello> ExchangeHelloAsync(Hello hello, CancellationToken cancellationToken)
         {
             folder.RequireOpen(); cancellationToken.ThrowIfCancellationRequested(); ValidateHello(hello, session.RemoteDeviceId);
@@ -563,13 +583,19 @@ public sealed class TransportFolder : IAsyncDisposable
         { folder.RequireOpen(); cancellationToken.ThrowIfCancellationRequested(); return ValueTask.FromResult(session.ReadIndexTarget()); }
         public ValueTask<Core.Sync.PeerIndexPage> ReadIndexAsync(long afterSequence, int limit, CancellationToken cancellationToken)
         { folder.RequireOpen(); cancellationToken.ThrowIfCancellationRequested(); return ValueTask.FromResult(session.ReadIndex(afterSequence, limit)); }
-        public async ValueTask<ReadOnlyMemory<byte>> ReadBlockAsync(ReadOnlyMemory<byte> hash, int length, CancellationToken cancellationToken)
+        public ValueTask<ReadOnlyMemory<byte>> ReadBlockAsync(ReadOnlyMemory<byte> hash, int length, CancellationToken cancellationToken)
+            => ReadBlockWithProgressAsync(hash, length, null, cancellationToken);
+
+        public async ValueTask<ReadOnlyMemory<byte>> ReadBlockWithProgressAsync(ReadOnlyMemory<byte> hash, int length,
+            Func<int, CancellationToken, ValueTask>? progress, CancellationToken cancellationToken)
         {
             folder.RequireOpen(); session.RequireClock();
             folder.RequirePublishedPath(hash, length, session.CorrelationId, cancellationToken);
-            if (folder.uploadThrottle is not null)
+            folder.Policy?.RequireUpload();
+            if (folder.uploadThrottle is not null && (folder.Policy?.LimitRate(lan) ?? true))
             {
-                TimeSpan waited = await folder.uploadThrottle.AcquireAsync(length, cancellationToken).ConfigureAwait(false);
+                TimeSpan waited = await folder.uploadThrottle.AcquireAsync(length, cancellationToken, progress,
+                    () => folder.Policy?.RequireUpload()).ConfigureAwait(false);
                 if (waited > TimeSpan.FromMilliseconds(10))
                     folder.puller.RecordBlockRoute("transfer.upload_rate_limited", 1, length);
             }
@@ -579,6 +605,7 @@ public sealed class TransportFolder : IAsyncDisposable
                 using var blocks = new PublishedBlocks(folder.rootPath, folder.index);
                 return blocks.TryRead(frozen, length, cancellationToken) ?? throw new FileNotFoundException("Published block is unavailable.");
             }, cancellationToken).ConfigureAwait(false);
+            folder.Policy?.RequireUpload();
             session.RequireClock(); folder.ReportBytesTransferred(bytes.Length, download: false); return bytes;
         }
         public ValueTask DisposeAsync() { session.Disconnect(); folder.RetireClockSession(session); return ValueTask.CompletedTask; }

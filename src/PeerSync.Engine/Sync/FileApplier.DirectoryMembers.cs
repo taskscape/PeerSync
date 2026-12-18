@@ -52,7 +52,7 @@ public sealed partial class FileApplier
                     {
                         using var borrowed = new SafeFileHandle(temporary.DangerousGetHandle(), ownsHandle: false);
                         using var stream = new FileStream(borrowed, FileAccess.ReadWrite, 0, isAsync: false);
-                        await new ChunkAssembler(tree, index, journal).AssembleAsync(original, stream, fetch, token).ConfigureAwait(false); stream.Flush(flushToDisk: true);
+                        await new ChunkAssembler(tree, index, journal, Policy).AssembleAsync(original, stream, fetch, token).ConfigureAwait(false); stream.Flush(flushToDisk: true);
                     }
                     FileMetadata.PrepareNewFile(parents.Parent, temporary); FileMetadata.SetMtime(temporary, original.MtimeTicks);
                     // Keep the visible Hidden value through rename/replay;

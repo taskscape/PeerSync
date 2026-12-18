@@ -52,6 +52,8 @@ message Peer {
 message PeerList {
   bytes folder_id = 1;
   repeated Peer peers = 2;
+  // This membership was rejected at capacity. Retry in the next announcement.
+  bool folder_full = 3;
 }
 
 message PunchNow {

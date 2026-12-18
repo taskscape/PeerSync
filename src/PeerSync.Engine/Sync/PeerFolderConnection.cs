@@ -23,6 +23,9 @@ public sealed class PeerFolderConnection : IAsyncDisposable
     private int disposed;
     internal PeerFolderConnection(TransportFolder owner, IPeerTransport transport, PeerIndexSession session)
     { this.owner = owner; this.transport = transport; this.session = session; remote = session.RemoteDeviceId; }
+    internal bool IsLan => transport.IsLan;
+    internal bool ManagesBlockTimeouts => transport.ManagesBlockTimeouts;
+    internal bool SupportsSpeculativeReads => transport.SupportsSpeculativeReads;
     public byte[] RemoteDeviceId => remote.ToArray();
     public PeerClockStatus ClockStatus => session.ClockStatus;
     public Guid? SharedSessionId => (transport as IPeerSessionIdentity)?.SessionId;

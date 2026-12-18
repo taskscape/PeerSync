@@ -228,6 +228,48 @@ public sealed class QuicPeerSessionTests
             Directory.Delete(diagnosticsDirectory, recursive: true);
     }
 
+    [Theory]
+    [InlineData(8)]
+    [InlineData(1)]
+    public async Task IdleBlockStreamsDoNotStarveOtherAuthenticatedFolders(int serverSlots)
+    {
+        if (!QuicListener.IsSupported) return;
+        using var stop = CancellationTokenSource.CreateLinkedTokenSource(TestContext.Current.CancellationToken);
+        stop.CancelAfter(TimeSpan.FromSeconds(20));
+        using var serverCertificate = CreateCertificate();
+        using var clientCertificate = CreateCertificate();
+        byte[] serverId = PeerTls.DeviceId(serverCertificate), clientId = PeerTls.DeviceId(clientCertificate);
+        FolderKeys[] keys = Enumerable.Range(0, 9).Select(_ => FolderKeys.CreateNew()).ToArray();
+        QuicPeerOptions MultipleFolders(X509Certificate2 certificate, byte[] local, byte[] remote, int slots) => new()
+        {
+            Certificate = certificate,
+            IsDevicePinned = id => id.SequenceEqual(remote),
+            CreateHello = Options(certificate, keys[0], remote, local, _ => AuthDecision.Allowed).CreateHello,
+            Folders = keys.Select(key => new PeerFolderRegistration(key, _ => AuthDecision.Allowed,
+                _ => new EmptyHandler(local, key))).ToArray(),
+            MaximumConcurrentBlockStreams = slots,
+            RequestTimeout = TimeSpan.FromSeconds(4),
+        };
+        try
+        {
+            await using var listener = await QuicPeerListener.ListenAsync(new IPEndPoint(IPAddress.Loopback, 0),
+                MultipleFolders(serverCertificate, serverId, clientId, serverSlots), stop.Token);
+            var accepting = listener.AcceptAsync(stop.Token).AsTask();
+            await using var client = await QuicPeerSession.ConnectAsync(listener.LocalEndPoint,
+                MultipleFolders(clientCertificate, clientId, serverId, 8), cancellationToken: stop.Token);
+            await using var server = await accepting;
+            client.AuthenticatedFolders.Count.ShouldBe(keys.Length);
+            byte[] data = [1, 2, 3, 4], hash = Blake3.Hasher.Hash(data).AsSpan().ToArray();
+            foreach (var folder in client.AuthenticatedFolders)
+                (await folder.Transport!.ReadBlockAsync(hash, data.Length, stop.Token)).ToArray().ShouldBe(data);
+            // Mix reuse and eviction under contention, including a peer with a smaller pool.
+            await Task.WhenAll(client.AuthenticatedFolders.Reverse().Select(async folder =>
+                (await folder.Transport!.ReadBlockAsync(hash, data.Length, stop.Token)).ToArray().ShouldBe(data)));
+            client.Closed.IsCompleted.ShouldBeFalse();
+        }
+        finally { foreach (var key in keys) key.Dispose(); }
+    }
+
     private static QuicPeerOptions Options(X509Certificate2 certificate, FolderKeys keys,
         byte[] expectedIdentity, byte[] suppliedHelloIdentity, Func<byte[], AuthDecision> authorize,
         DiagnosticJournal? diagnostics = null, Action<byte[], MessageFailure>? addStrike = null) => new()

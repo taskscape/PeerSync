@@ -64,10 +64,14 @@ internal sealed class PresenceRegistry(TimeProvider? clock = null)
         lock (gate)
         {
             RequireCurrentLocked(session);
+            var full = new HashSet<string>(StringComparer.Ordinal);
             foreach (string folderKey in folderKeys)
                 if (sessions.Values.Count(peer => !ReferenceEquals(peer, session)
                     && IsLiveLocked(peer) && peer.FolderKeys.Contains(folderKey)) >= MaximumPeersPerFolder)
-                    throw new ArgumentException("Folder peer limit exceeded.", nameof(announcement));
+                    full.Add(folderKey);
+            folderKeys.ExceptWith(full);
+            session.FullFolders = full;
+            foreach (string folderKey in full) QueueListLocked(session, folderKey);
             string[] affected = session.FolderKeys.Union(folderKeys, StringComparer.Ordinal).ToArray();
             session.FolderKeys = folderKeys;
             session.Endpoints = endpoints;
@@ -188,15 +192,17 @@ internal sealed class PresenceRegistry(TimeProvider? clock = null)
         {
             if (!IsLiveLocked(receiver)) continue;
             foreach (string folderKey in affected)
-            {
-                if (!receiver.FolderKeys.Contains(folderKey)
-                    || !receiver.PendingPeerLists.Add(folderKey)) continue;
-                var pending = new ServerMessage
-                { PeerList = new PeerList { FolderId = ByteString.CopyFrom(Convert.FromHexString(folderKey)) } };
-                if (!receiver.Outgoing.Writer.TryWrite(pending))
-                    receiver.PendingPeerLists.Remove(folderKey);
-            }
+                if (receiver.FolderKeys.Contains(folderKey)) QueueListLocked(receiver, folderKey);
         }
+    }
+
+    private static void QueueListLocked(PresenceSession receiver, string folderKey)
+    {
+        if (!receiver.PendingPeerLists.Add(folderKey)) return;
+        var pending = new ServerMessage
+        { PeerList = new PeerList { FolderId = ByteString.CopyFrom(Convert.FromHexString(folderKey)) } };
+        if (!receiver.Outgoing.Writer.TryWrite(pending))
+            receiver.PendingPeerLists.Remove(folderKey);
     }
 
     internal bool TryMaterialize(PresenceSession receiver, ServerMessage queued, out ServerMessage? message)
@@ -211,13 +217,19 @@ internal sealed class PresenceRegistry(TimeProvider? clock = null)
         lock (gate)
         {
             receiver.PendingPeerLists.Remove(folderKey);
+            bool full = receiver.FullFolders.Contains(folderKey);
             if (!IsCurrentLocked(receiver) || !IsLiveLocked(receiver)
-                || !receiver.FolderKeys.Contains(folderKey))
+                || (!full && !receiver.FolderKeys.Contains(folderKey)))
             {
                 message = null;
                 return false;
             }
-            var list = new PeerList { FolderId = queued.PeerList.FolderId };
+            var list = new PeerList { FolderId = queued.PeerList.FolderId, FolderFull = full };
+            if (full)
+            {
+                message = new ServerMessage { PeerList = list };
+                return true;
+            }
             foreach (PresenceSession peer in sessions.Values)
             {
                 if (ReferenceEquals(peer, receiver) || !IsLiveLocked(peer)
@@ -271,6 +283,7 @@ internal sealed class PresenceSession
     internal Channel<ServerMessage> Outgoing { get; }
     internal CancellationTokenSource Lifetime { get; } = new();
     internal DateTimeOffset CreatedUtc { get; init; }
+    internal HashSet<string> FullFolders { get; set; } = new(StringComparer.Ordinal);
     internal HashSet<string> FolderKeys { get; set; } = new(StringComparer.Ordinal);
     internal HashSet<string> PendingPeerLists { get; } = new(StringComparer.Ordinal);
     internal List<Endpoint> Endpoints { get; set; } = [];

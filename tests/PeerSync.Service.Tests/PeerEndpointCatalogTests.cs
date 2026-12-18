@@ -16,11 +16,11 @@ public sealed class PeerEndpointCatalogTests
         var catalog = new PeerEndpointCatalog(clock);
         var address = new IPEndPoint(IPAddress.Parse("192.168.1.10"), 47821);
 
-        catalog.Remember("peer", address, ConnectionSource.Public);
+        catalog.Remember("peer", address, ConnectionSource.Public).ShouldBeTrue();
         clock.Advance(TimeSpan.FromMinutes(1));
-        catalog.Remember("peer", address, ConnectionSource.Lan);
+        catalog.Remember("peer", address, ConnectionSource.Lan).ShouldBeTrue();
         clock.Advance(TimeSpan.FromMinutes(1));
-        catalog.Remember("peer", address, ConnectionSource.Public);
+        catalog.Remember("peer", address, ConnectionSource.Public).ShouldBeFalse();
 
         var endpoint = catalog.Snapshot("peer").ShouldHaveSingleItem();
         endpoint.Source.ShouldBe(ConnectionSource.Lan);

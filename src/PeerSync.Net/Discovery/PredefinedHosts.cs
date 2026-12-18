@@ -16,6 +16,7 @@ public sealed class PredefinedHosts : IAsyncDisposable
     private readonly TimeProvider timeProvider;
     private readonly CancellationTokenSource stop = new();
     private readonly ConcurrentDictionary<string, byte> active = new(StringComparer.OrdinalIgnoreCase);
+    private TaskCompletionSource refresh = new(TaskCreationOptions.RunContinuationsAsynchronously);
     private Task? runner;
     private int started;
     private int disposed;
@@ -46,6 +47,9 @@ public sealed class PredefinedHosts : IAsyncDisposable
         return ResolveAndDialOnceAsync(cancellationToken);
     }
 
+    // Coalesce network changes, including changes while a dial is still in flight.
+    internal void RequestRefresh() => Volatile.Read(ref refresh).TrySetResult();
+
     private async Task RunAsync(CancellationToken cancellationToken)
     {
         try
@@ -53,7 +57,9 @@ public sealed class PredefinedHosts : IAsyncDisposable
             while (!cancellationToken.IsCancellationRequested)
             {
                 await ResolveAndDialOnceAsync(cancellationToken).ConfigureAwait(false);
-                await Task.Delay(RefreshInterval, timeProvider, cancellationToken).ConfigureAwait(false);
+                try { await refresh.Task.WaitAsync(RefreshInterval, timeProvider, cancellationToken).ConfigureAwait(false); }
+                catch (TimeoutException) { }
+                Volatile.Write(ref refresh, new(TaskCreationOptions.RunContinuationsAsynchronously));
             }
         }
         catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested) { }
@@ -114,7 +120,8 @@ public sealed class PredefinedHosts : IAsyncDisposable
             || uri.HostNameType == UriHostNameType.Unknown || uri.Port is < 1 or > 65535
             || uri.UserInfo.Length != 0 || uri.Query.Length != 0 || uri.Fragment.Length != 0
             || uri.AbsolutePath is not ("" or "/")) return false;
-        host = uri.HostNameType == UriHostNameType.IPv6 ? uri.Host[1..^1] : uri.Host;
+        // Uri.Host drops the interface scope of link-local IPv6 addresses.
+        host = uri.HostNameType == UriHostNameType.IPv6 ? uri.DnsSafeHost : uri.Host;
         port = uri.Port;
         return true;
     }

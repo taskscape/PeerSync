@@ -150,7 +150,7 @@ internal sealed partial class MainWindow : Window, IDisposable
     {
         if (folders.SelectedItem is not FolderItem folder) return;
         using var client = ControlStatusClient.CreateForInstalledService();
-        if (folder.State == "Paused") await client.ResumeFolderAsync(folder.Id);
+        if (folder.State is "Paused" or "Unavailable") await client.ResumeFolderAsync(folder.Id);
         else await client.PauseFolderAsync(folder.Id);
     }
 

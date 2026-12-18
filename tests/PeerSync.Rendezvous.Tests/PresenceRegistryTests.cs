@@ -97,7 +97,29 @@ public sealed class PresenceRegistryTests
         list.Peers.Count.ShouldBe(PresenceRegistry.MaximumPeersPerFolder - 1);
         new ServerMessage { PeerList = list }.CalculateSize().ShouldBeLessThan(256 * 1024);
         PresenceSession overflow = registry.Open(Id(65), Remote("203.0.113.65"));
-        Should.Throw<ArgumentException>(() => registry.Announce(overflow, Announcement(folder, 41065)));
+        registry.Announce(overflow, Announcement(folder, 41065));
+        overflow.FolderKeys.ShouldBeEmpty();
+        LastList(registry, overflow).FolderFull.ShouldBeTrue();
+
+        byte[] other = Id(80);
+        var partner = registry.Open(Id(66), Remote("203.0.113.66"));
+        registry.Announce(partner, Announcement(other, 41066));
+        Announce both = Announcement(folder, 41065);
+        both.FolderIds.Add(ByteString.CopyFrom(other));
+        registry.Announce(overflow, both);
+        overflow.FolderKeys.Single().ShouldBe(Convert.ToHexString(other));
+        var lists = new[] { Read(registry, overflow).PeerList, Read(registry, overflow).PeerList };
+        lists.Single(l => l.FolderFull).FolderId.ToByteArray().ShouldBe(folder);
+        lists.Single(l => !l.FolderFull).Peers.Single().DeviceId.ToByteArray().ShouldBe(partner.DeviceId);
+        LastList(registry, partner).Peers.Single().DeviceId.ToByteArray().ShouldBe(overflow.DeviceId);
+        registry.TryGetShared(overflow, last!.DeviceId, folder, out _).ShouldBeFalse();
+
+        registry.Close(last);
+        registry.Announce(overflow, both);
+        overflow.FolderKeys.Count.ShouldBe(2);
+        var recovered = new[] { Read(registry, overflow).PeerList, Read(registry, overflow).PeerList };
+        recovered.All(l => !l.FolderFull).ShouldBeTrue();
+        recovered.Single(l => l.FolderId.Span.SequenceEqual(folder)).Peers.Count.ShouldBe(63);
     }
 
     [Fact]

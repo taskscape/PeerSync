@@ -18,6 +18,10 @@ internal sealed class PortMapper(int port, DiagnosticJournal? diagnostics = null
     private int nextOperation;
     private int disposed;
     private int discoveryStarted;
+    private bool discoveryRequested;
+    private static string Key(INatDevice device) => device.NatProtocol + "|" + device.DeviceEndpoint;
+    private bool IsCurrent(DeviceState state) => devices.TryGetValue(Key(state.Device), out var active)
+        && ReferenceEquals(active, state);
     internal event Action? MappingsChanged;
 
     internal IReadOnlyList<IPEndPoint> PublicEndpoints => devices.Values
@@ -29,13 +33,14 @@ internal sealed class PortMapper(int port, DiagnosticJournal? diagnostics = null
         ObjectDisposedException.ThrowIf(Volatile.Read(ref disposed) != 0, this);
         ArgumentOutOfRangeException.ThrowIfLessThan(port, 1);
         ArgumentOutOfRangeException.ThrowIfGreaterThan(port, 65535);
-        if (renewer is not null) return;
+        discoveryRequested = true;
+        if (Volatile.Read(ref discoveryStarted) != 0) return;
         NatUtility.DeviceFound += OnDeviceFound;
         try
         {
             NatUtility.StartDiscovery();
             Volatile.Write(ref discoveryStarted, 1);
-            renewer = Task.Run(RenewLoopAsync);
+            renewer ??= Task.Run(RenewLoopAsync);
             diagnostics?.TryWrite(new("nat.discovery_started", "port_mapping")
             { Level = DiagnosticLevel.Debug });
         }
@@ -48,6 +53,26 @@ internal sealed class PortMapper(int port, DiagnosticJournal? diagnostics = null
         }
     }
 
+    // Called by the serialized recovery worker. Never delete a previous
+    // gateway's leases through an identical address on the new network.
+    internal void NetworkChanged()
+    {
+        if (Volatile.Read(ref disposed) != 0) return;
+        if (Interlocked.Exchange(ref discoveryStarted, 0) != 0)
+        {
+            NatUtility.DeviceFound -= OnDeviceFound;
+            try { NatUtility.StopDiscovery(); }
+            catch (Exception error) when (IsGatewayError(error))
+            {
+                diagnostics?.TryWrite(new("nat.discovery_restart_failed", "port_mapping")
+                { Level = DiagnosticLevel.Warning, ErrorCode = error.GetType().Name });
+            }
+        }
+        devices.Clear();
+        MappingsChanged?.Invoke();
+        if (discoveryRequested) Start();
+    }
+
     private void OnDeviceFound(object? sender, DeviceEventArgs eventArgs) => _ = ObserveDeviceAsync(eventArgs.Device);
 
     // The discovery callback is synchronous. Retain one owned task per device
@@ -56,8 +81,8 @@ internal sealed class PortMapper(int port, DiagnosticJournal? diagnostics = null
     internal Task ObserveDeviceAsync(INatDevice device)
     {
         if (Volatile.Read(ref disposed) != 0) return Task.CompletedTask;
-        string key = device.NatProtocol + "|" + device.DeviceEndpoint;
-        DeviceState state = devices.GetOrAdd(key, _ => new DeviceState(device));
+        DeviceState state = devices.AddOrUpdate(Key(device), _ => new DeviceState(device),
+            (_, previous) => ReferenceEquals(previous.Device, device) ? previous : new DeviceState(device));
         Task task = state.BeginDiscoveryMap(() => MapDeviceAsync(state, stopping.Token), out bool started);
         if (!started) return task;
         int id = Interlocked.Increment(ref nextOperation);
@@ -124,17 +149,20 @@ internal sealed class PortMapper(int port, DiagnosticJournal? diagnostics = null
                 diagnostics?.TryWrite(new("nat.external_address_unavailable", "port_mapping")
                 { Level = DiagnosticLevel.Debug, ErrorCode = error.GetType().Name });
             }
+            if (!IsCurrent(state)) return;
             if (state.SetExternal(external, clock.GetUtcNow()))
                 try { MappingsChanged?.Invoke(); } catch { }
             foreach (NatTransport protocol in new[] { NatTransport.Udp, NatTransport.Tcp })
             {
                 cancellationToken.ThrowIfCancellationRequested();
+                if (!IsCurrent(state)) return;
                 if (protocol == NatTransport.Udp ? !renewUdp : !renewTcp) continue;
                 try
                 {
                     Mapping actual = await state.Device.CreatePortMapAsync(
                         new Mapping(protocol, port, port, 3600, "PeerSync"))
                         .WaitAsync(TimeSpan.FromSeconds(10), cancellationToken).ConfigureAwait(false);
+                    if (!IsCurrent(state)) return;
                     int leaseSeconds = actual.Lifetime > 0 ? Math.Min(actual.Lifetime, 3600) : 3600;
                     Mapping? previous = state.Set(protocol, actual, clock.GetUtcNow(), leaseSeconds);
                     try { MappingsChanged?.Invoke(); } catch { }

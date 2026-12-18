@@ -122,7 +122,7 @@ internal sealed partial class MainWindow
         DashboardStyle.Identify(waitingDetails, "WaitingFolderDetails");
         waitingDetails.Click += (_, _) =>
         {
-            var waitingFolder = model.Folders.FirstOrDefault(folder => folder.State != "Paused" && folder.CompleteSnapshot && folder.ConnectedPeers == 0);
+            var waitingFolder = model.Folders.FirstOrDefault(folder => folder.State == "Active" && folder.CompleteSnapshot && folder.ConnectedPeers == 0);
             if (waitingFolder is not null) NavigateToFolder(waitingFolder.Id);
         };
         recovery.Children.Add(waitingDetails);
@@ -351,7 +351,7 @@ internal sealed partial class MainWindow
 
     private void UpdateOverview()
     {
-        int waiting = model.Folders.Count(folder => folder.State != "Paused" && folder.CompleteSnapshot && folder.ConnectedPeers == 0);
+        int waiting = model.Folders.Count(folder => folder.State == "Active" && folder.CompleteSnapshot && folder.ConnectedPeers == 0);
         overviewSummary.Text = waiting == 0 ? "Manage the folders shared by this PC." : $"{waiting} {(waiting == 1 ? "folder is" : "folders are")} waiting for another device.";
         emptyFolders.Visibility = model.Folders.Count == 0 ? Visibility.Visible : Visibility.Collapsed;
         attention.Visibility = !model.ServiceAvailable || waiting > 0 ? Visibility.Visible : Visibility.Collapsed;

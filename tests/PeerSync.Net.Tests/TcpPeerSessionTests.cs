@@ -19,6 +19,42 @@ namespace PeerSync.Net.Tests;
 public sealed class TcpPeerSessionTests
 {
     [Fact]
+    public async Task ForwardedPortRemainsTheDataDestination()
+    {
+        using var stop = CancellationTokenSource.CreateLinkedTokenSource(TestContext.Current.CancellationToken);
+        stop.CancelAfter(TimeSpan.FromSeconds(15));
+        using var a = CreateCertificate();
+        using var b = CreateCertificate();
+        await using var server = TcpPeerListener.Listen(new(IPAddress.Loopback, 0), Options(a, PeerTls.DeviceId(b)));
+        await using var client = TcpPeerListener.Listen(new(IPAddress.Loopback, 0), Options(b, PeerTls.DeviceId(a)));
+        using var bridge = new System.Net.Sockets.TcpListener(IPAddress.Loopback, 0);
+        bridge.Start();
+        var route = (IPEndPoint)bridge.LocalEndpoint;
+        async Task Forward()
+        {
+            using var front = await bridge.AcceptTcpClientAsync(stop.Token);
+            using var back = new System.Net.Sockets.TcpClient();
+            await back.ConnectAsync(server.LocalEndPoint, stop.Token);
+            await Task.WhenAny(front.GetStream().CopyToAsync(back.GetStream(), stop.Token),
+                back.GetStream().CopyToAsync(front.GetStream(), stop.Token));
+        }
+        Task control = Forward();
+        Task data = Forward();
+        await using (var outgoing = await client.ConnectAsync(route, stop.Token))
+        await using (var incoming = await server.AcceptAsync(stop.Token))
+        {
+            outgoing.RemoteEndPoint.ShouldBe(route);
+            await using var send = await outgoing.OpenDataConnectionAsync(outgoing.RemoteEndPoint, stop.Token);
+            await using var receive = await incoming.AcceptDataConnectionAsync(stop.Token);
+            await send.Stream.WriteAsync(new byte[] { 42 }, stop.Token);
+            var bytes = new byte[1];
+            await receive.Stream.ReadExactlyAsync(bytes, stop.Token);
+            bytes[0].ShouldBe((byte)42);
+        }
+        await Task.WhenAll(control, data).WaitAsync(stop.Token);
+    }
+
+    [Fact]
     public async Task ControlAndThreeDataLanesUsePinnedMutualTlsAndOneTimeSessionTicket()
     {
         using var stop = CancellationTokenSource.CreateLinkedTokenSource(TestContext.Current.CancellationToken);

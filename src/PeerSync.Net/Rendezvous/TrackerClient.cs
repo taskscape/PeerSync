@@ -17,6 +17,7 @@ namespace PeerSync.Net.Rendezvous;
 internal sealed class TrackerClient : IAsyncDisposable
 {
     private static readonly TimeSpan AnnounceInterval = TimeSpan.FromMinutes(5);
+    private static readonly TimeSpan ConnectionTimeout = TimeSpan.FromSeconds(30);
     private readonly Uri server;
     private readonly X509Certificate2 certificate;
     private readonly Func<Announce> announcement;
@@ -27,6 +28,9 @@ internal sealed class TrackerClient : IAsyncDisposable
     private readonly CancellationTokenSource stopping = new();
     private Task? worker;
     private int connected;
+    private readonly SemaphoreSlim reconnect = new(0, 1);
+    private readonly object connectionGate = new();
+    private CancellationTokenSource? connecting;
     // The response reader sets this; failure and disconnect read it after all session tasks end.
     private Guid? observedSessionId;
 
@@ -55,6 +59,21 @@ internal sealed class TrackerClient : IAsyncDisposable
     // when its bounded critical-request queue is full or the link is offline.
     internal void Refresh() => outgoing.Refresh();
 
+    internal void NetworkRestored()
+    {
+        Refresh();
+        lock (connectionGate)
+        {
+            if (IsConnected || stopping.IsCancellationRequested) return;
+            if (reconnect.CurrentCount == 0) reconnect.Release();
+            // A stalled TLS handshake has no writer or backoff wait to wake.
+            if (connecting is not null) _ = connecting.CancelAsync();
+        }
+    }
+
+    internal Task<bool> WaitToReconnectAsync(TimeSpan delay, CancellationToken token)
+        => reconnect.WaitAsync(delay, token);
+
     internal bool RequestRelay(ReadOnlySpan<byte> peerDeviceId, ReadOnlySpan<byte> folderId)
     {
         if (!IsConnected || peerDeviceId.Length != 32 || folderId.Length != 32) return false;
@@ -82,12 +101,19 @@ internal sealed class TrackerClient : IAsyncDisposable
         while (!stopping.IsCancellationRequested)
         {
             var elapsed = Stopwatch.StartNew();
+            using var session = CancellationTokenSource.CreateLinkedTokenSource(stopping.Token);
+            session.CancelAfter(ConnectionTimeout);
+            lock (connectionGate) connecting = session;
             try
             {
-                await RunSessionAsync(stopping.Token).ConfigureAwait(false);
+                await RunSessionAsync(session).ConfigureAwait(false);
                 failures = 0;
             }
             catch (Exception) when (stopping.IsCancellationRequested) { break; }
+            catch (Exception) when (session.IsCancellationRequested && reconnect.CurrentCount != 0)
+            {
+                failures = 0;
+            }
             catch (Exception error)
             {
                 // A long authenticated stream is a recovered connection, not
@@ -102,15 +128,20 @@ internal sealed class TrackerClient : IAsyncDisposable
                     Exception = error, HResult = error.HResult, NativeError = NativeSocketError(error),
                     ElapsedMilliseconds = elapsed.Elapsed.TotalMilliseconds });
             }
-            Volatile.Write(ref connected, 0);
+            finally
+            {
+                lock (connectionGate) connecting = null;
+                Volatile.Write(ref connected, 0);
+            }
             if (stopping.IsCancellationRequested) break;
             TimeSpan delay = TimeSpan.FromSeconds(Math.Min(300, 1 << Math.Min(failures++, 8)));
-            await Task.Delay(delay, stopping.Token).ConfigureAwait(false);
+            if (await WaitToReconnectAsync(delay, stopping.Token).ConfigureAwait(false)) failures = 0;
         }
     }
 
-    private async Task RunSessionAsync(CancellationToken cancellationToken)
+    private async Task RunSessionAsync(CancellationTokenSource session)
     {
+        CancellationToken cancellationToken = session.Token;
         observedSessionId = null;
         using var handler = new SocketsHttpHandler
         {
@@ -135,9 +166,16 @@ internal sealed class TrackerClient : IAsyncDisposable
         Announce firstAnnouncement = announcement();
         await call.RequestStream.WriteAsync(new ClientMessage { Announce = firstAnnouncement }, linked.Token)
             .ConfigureAwait(false);
+        lock (connectionGate)
+        {
+            session.CancelAfter(Timeout.InfiniteTimeSpan);
+            cancellationToken.ThrowIfCancellationRequested();
+            connecting = null;
+            Volatile.Write(ref connected, 1);
+            _ = reconnect.Wait(0, CancellationToken.None);
+        }
         LogAnnounce("tracker.announced_initial", firstAnnouncement);
         LogAnnounce("tracker.announcement_sent", firstAnnouncement);
-        Volatile.Write(ref connected, 1);
         diagnostics?.TryWrite(new("tracker.session_connected", "rendezvous")
         { Transport = DiagnosticTransport.Http2 });
         Task writer = outgoing.WriteLoopAsync(call.RequestStream, announcement, linked.Token,
@@ -222,6 +260,7 @@ internal sealed class TrackerClient : IAsyncDisposable
         outgoing.Complete();
         if (worker is not null)
             try { await worker.ConfigureAwait(false); } catch (OperationCanceledException) { }
+        reconnect.Dispose();
         stopping.Dispose();
     }
 }

@@ -10,6 +10,21 @@ namespace PeerSync.App.Tests;
 public sealed class DashboardViewModelTests
 {
     [Fact]
+    public void UnavailableFolderOffersRetryAndRecoversInPlace()
+    {
+        var model = new DashboardViewModel();
+        var update = Snapshot();
+        var folder = new FolderInfo { FolderId = new string('A', 64), Path = @"C:\Share", Unavailable = true };
+        update.Folders.Add(folder);
+        model.Apply(update);
+        model.Folders.Single().StatusText.ShouldBe("Unavailable");
+        model.Folders.Single().PauseLabel.ShouldBe("Retry");
+        folder.Unavailable = false;
+        model.Apply(update);
+        model.Folders.Single().State.ShouldBe("Active");
+    }
+
+    [Fact]
     public void PipeAccessDeniedOffersAccountAuthorization()
     {
         DashboardController.IsAuthorizationFailure(new IOException("pipe", new UnauthorizedAccessException())).ShouldBeTrue();

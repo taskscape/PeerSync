@@ -45,6 +45,14 @@ public sealed class LanDiscovery : IAsyncDisposable
         this.timeProvider = timeProvider ?? TimeProvider.System;
     }
 
+    internal Func<AddressFamily, bool> SupportsFamily { get; init; } = family =>
+        family == AddressFamily.InterNetwork ? Socket.OSSupportsIPv4 : Socket.OSSupportsIPv6;
+    // A non-null loopback port isolates local discovery tests from physical
+    // interfaces. Zero requests an ephemeral receive-only socket.
+    internal int? LoopbackPort { get; init; }
+    private bool LoopbackOnly => LoopbackPort.HasValue;
+
+    internal bool IsListening { get { lock (gate) return receivers.Count != 0; } }
     public event Action<DiscoveredLanPeer>? PeerDiscovered;
 
     public void Start()
@@ -57,15 +65,17 @@ public sealed class LanDiscovery : IAsyncDisposable
             NetworkChange.NetworkAddressChanged += OnNetworkAddressChanged;
             try
             {
-                TryOpenReceiver(AddressFamily.InterNetwork);
-                TryOpenReceiver(AddressFamily.InterNetworkV6);
-                if (receivers.Count == 0) throw new SocketException((int)SocketError.AddressFamilyNotSupported);
+                bool ipv4 = SupportsFamily(AddressFamily.InterNetwork);
+                bool ipv6 = SupportsFamily(AddressFamily.InterNetworkV6);
+                if (ipv4) TryOpenReceiver(AddressFamily.InterNetwork);
+                if (ipv6) TryOpenReceiver(AddressFamily.InterNetworkV6);
+                // A service may start before either interface or socket is
+                // ready. Keep both supervisors alive through a failed bind.
+                if (!ipv4 && !ipv6) throw new SocketException((int)SocketError.AddressFamilyNotSupported);
                 RefreshMemberships();
-                Socket? v4 = receivers.FirstOrDefault(s => s.AddressFamily == AddressFamily.InterNetwork);
-                Socket? v6 = receivers.FirstOrDefault(s => s.AddressFamily == AddressFamily.InterNetworkV6);
-                if (v4 is not null) receiveV4 = ReceiveLoopAsync(v4, stop.Token);
-                if (v6 is not null) receiveV6 = ReceiveLoopAsync(v6, stop.Token);
-                announce = AnnounceLoopAsync(stop.Token);
+                if (ipv4) receiveV4 = SuperviseAsync(AddressFamily.InterNetwork, stop.Token);
+                if (ipv6) receiveV6 = SuperviseAsync(AddressFamily.InterNetworkV6, stop.Token);
+                if (LoopbackPort != 0) announce = AnnounceLoopAsync(stop.Token);
             }
             catch
             {
@@ -88,7 +98,18 @@ public sealed class LanDiscovery : IAsyncDisposable
             {
                 socket.SetSocketOption(SocketOptionLevel.Socket, SocketOptionName.ReuseAddress, true);
                 if (family == AddressFamily.InterNetworkV6) socket.DualMode = false;
-                socket.Bind(new IPEndPoint(family == AddressFamily.InterNetwork ? IPAddress.Any : IPAddress.IPv6Any, DiscoveryPort));
+                IPAddress address = family == AddressFamily.InterNetwork
+                    ? (LoopbackOnly ? IPAddress.Loopback : IPAddress.Any)
+                    : (LoopbackOnly ? IPAddress.IPv6Loopback : IPAddress.IPv6Any);
+                socket.Bind(new IPEndPoint(address, LoopbackPort ?? DiscoveryPort));
+                if (LoopbackPort > 0 && family == AddressFamily.InterNetwork)
+                {
+                    socket.SetSocketOption(SocketOptionLevel.IP, SocketOptionName.AddMembership,
+                        new MulticastOption(IPv4Group, IPAddress.Loopback));
+                    socket.SetSocketOption(SocketOptionLevel.IP, SocketOptionName.MulticastInterface,
+                        IPAddress.Loopback.GetAddressBytes());
+                    socket.SetSocketOption(SocketOptionLevel.IP, SocketOptionName.MulticastTimeToLive, 0);
+                }
                 receivers.Add(socket);
             }
             catch { socket.Dispose(); throw; }
@@ -111,7 +132,7 @@ public sealed class LanDiscovery : IAsyncDisposable
     {
         lock (gate)
         {
-            if (!started || Volatile.Read(ref disposed) != 0) return;
+            if (LoopbackOnly || !started || Volatile.Read(ref disposed) != 0) return;
             try
             {
                 var desiredV4 = new HashSet<int>();
@@ -187,8 +208,18 @@ public sealed class LanDiscovery : IAsyncDisposable
         { Level = DiagnosticLevel.Debug, ItemsVisited = desired.Count, ItemsChanged = changed });
     }
 
+    internal static IReadOnlyCollection<ReadOnlyMemory<byte>> NextAnnouncement(
+        IReadOnlyCollection<ReadOnlyMemory<byte>> folders, ref int offset)
+    {
+        if (offset >= folders.Count) offset = 0;
+        var page = folders.Skip(offset).Take(LanDiscoveryPacket.MaximumFolderTags).ToArray();
+        offset += page.Length;
+        return page;
+    }
+
     private async Task AnnounceLoopAsync(CancellationToken cancellationToken)
     {
+        int offset = 0;
         try
         {
             while (!cancellationToken.IsCancellationRequested)
@@ -196,7 +227,7 @@ public sealed class LanDiscovery : IAsyncDisposable
                 try
                 {
                     IReadOnlyCollection<ReadOnlyMemory<byte>> folders = getFolderIds();
-                    byte[] packet = LanDiscoveryPacket.Create(deviceId, listenPort, folders, timeProvider.GetUtcNow());
+                    byte[] packet = LanDiscoveryPacket.Create(deviceId, listenPort, NextAnnouncement(folders, ref offset), timeProvider.GetUtcNow());
                     await SendOnInterfacesAsync(packet, cancellationToken).ConfigureAwait(false);
                 }
                 catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested) { throw; }
@@ -215,13 +246,21 @@ public sealed class LanDiscovery : IAsyncDisposable
 
     private async Task SendOnInterfacesAsync(byte[] packet, CancellationToken cancellationToken)
     {
+        Socket? send4 = Receiver(AddressFamily.InterNetwork);
+        if (LoopbackPort is { } port)
+        {
+            if (port > 0 && send4 is not null)
+                await send4.SendToAsync(packet, SocketFlags.None, new IPEndPoint(IPv4Group, port), cancellationToken)
+                    .ConfigureAwait(false);
+            return;
+        }
+        Socket? send6 = Receiver(AddressFamily.InterNetworkV6);
         foreach (NetworkInterface nic in GetUsableInterfaces())
         {
             IPInterfaceProperties properties;
             try { properties = nic.GetIPProperties(); }
             catch (NetworkInformationException) { continue; }
             IPv4InterfaceProperties? v4 = SafeIPv4(nic);
-            Socket? send4 = receivers.FirstOrDefault(s => s.AddressFamily == AddressFamily.InterNetwork);
             if (v4 is not null && send4 is not null)
             {
                 if (nic.SupportsMulticast)
@@ -248,7 +287,6 @@ public sealed class LanDiscovery : IAsyncDisposable
             }
 
             IPv6InterfaceProperties? v6 = SafeIPv6(nic);
-            Socket? send6 = receivers.FirstOrDefault(s => s.AddressFamily == AddressFamily.InterNetworkV6);
             if (nic.SupportsMulticast && v6 is not null && send6 is not null)
             {
                 try
@@ -267,16 +305,55 @@ public sealed class LanDiscovery : IAsyncDisposable
         }
     }
 
-    private async Task ReceiveLoopAsync(Socket socket, CancellationToken cancellationToken)
+    internal Socket? Receiver(AddressFamily family)
+    {
+        lock (gate) return receivers.FirstOrDefault(s => s.AddressFamily == family);
+    }
+
+    private async Task SuperviseAsync(AddressFamily family, CancellationToken token)
+    {
+        int failures = 0;
+        while (!token.IsCancellationRequested)
+        {
+            if (Receiver(family) is { } socket)
+            {
+                try { await ReceiveLoopAsync(socket, () => failures = 0, token).ConfigureAwait(false); }
+                catch (Exception error) when (error is SocketException or ObjectDisposedException or OperationCanceledException)
+                {
+                    if (token.IsCancellationRequested) return;
+                    diagnostics?.TryWrite(new("discovery.lan_receive_failed", "lan_discovery")
+                    { Level = DiagnosticLevel.Warning, ErrorCode = error.GetType().Name, Exception = error, HResult = error.HResult });
+                }
+                lock (gate)
+                {
+                    receivers.Remove(socket);
+                    (family == AddressFamily.InterNetwork ? joinedV4 : joinedV6).Clear();
+                    socket.Dispose();
+                }
+            }
+            await Task.Delay(TimeSpan.FromSeconds(1 << Math.Min(failures++, 5)), timeProvider, token).ConfigureAwait(false);
+            lock (gate)
+            {
+                if (token.IsCancellationRequested) return;
+                TryOpenReceiver(family);
+                RefreshMemberships();
+            }
+        }
+    }
+
+    private async Task ReceiveLoopAsync(Socket socket, Action receivedPacket, CancellationToken cancellationToken)
     {
         byte[] buffer = new byte[LanDiscoveryPacket.MaximumPacketBytes + 1];
-        try
+        EndPoint placeholder = socket.AddressFamily == AddressFamily.InterNetwork
+            ? new IPEndPoint(IPAddress.Any, 0) : new IPEndPoint(IPAddress.IPv6Any, 0);
+        while (!cancellationToken.IsCancellationRequested)
         {
-            while (!cancellationToken.IsCancellationRequested)
+            SocketReceiveFromResult received;
+            try { received = await socket.ReceiveFromAsync(buffer, SocketFlags.None, placeholder, cancellationToken).ConfigureAwait(false); }
+            catch (SocketException error) when (error.SocketErrorCode == SocketError.MessageSize) { continue; }
+            receivedPacket();
+            try
             {
-                EndPoint placeholder = socket.AddressFamily == AddressFamily.InterNetwork
-                    ? new IPEndPoint(IPAddress.Any, 0) : new IPEndPoint(IPAddress.IPv6Any, 0);
-                SocketReceiveFromResult received = await socket.ReceiveFromAsync(buffer, SocketFlags.None, placeholder, cancellationToken).ConfigureAwait(false);
                 if (received.ReceivedBytes > LanDiscoveryPacket.MaximumPacketBytes
                     || !LanDiscoveryPacket.TryDecode(buffer.AsSpan(0, received.ReceivedBytes), out var announcement)
                     || announcement is null)
@@ -287,7 +364,7 @@ public sealed class LanDiscovery : IAsyncDisposable
                 if (CryptographicOperations.FixedTimeEquals(announcement.DeviceId, deviceId)) continue;
                 IReadOnlyCollection<ReadOnlyMemory<byte>> folders = getFolderIds();
                 if (!LanDiscoveryPacket.MatchesAnyFolder(announcement, folders, timeProvider.GetUtcNow())) continue;
-                if (received.RemoteEndPoint is not IPEndPoint remote || remote.Address.IsIPv6Multicast || IPAddress.IsLoopback(remote.Address)) continue;
+                if (received.RemoteEndPoint is not IPEndPoint remote || remote.Address.IsIPv6Multicast || (!LoopbackOnly && IPAddress.IsLoopback(remote.Address))) continue;
                 string peerKey = Convert.ToHexString(announcement.DeviceId) + "|" + remote.Address + "|" + announcement.ListenPort;
                 DateTimeOffset now = timeProvider.GetUtcNow();
                 lock (gate)
@@ -311,14 +388,12 @@ public sealed class LanDiscovery : IAsyncDisposable
                     }
                 }
             }
-        }
-        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested) { }
-        catch (ObjectDisposedException) when (cancellationToken.IsCancellationRequested) { }
-        catch (SocketException) when (cancellationToken.IsCancellationRequested) { }
-        catch (Exception error)
-        {
-            diagnostics?.TryWrite(new("discovery.lan_receive_failed", "lan_discovery")
-            { Level = DiagnosticLevel.Warning, ErrorCode = error.GetType().Name, Exception = error, HResult = error.HResult });
+            catch (Exception error)
+            {
+                if (cancellationToken.IsCancellationRequested) return;
+                diagnostics?.TryWrite(new("discovery.lan_packet_failed", "lan_discovery")
+                { Level = DiagnosticLevel.Warning, ErrorCode = error.GetType().Name, Exception = error, HResult = error.HResult });
+            }
         }
     }
 

@@ -74,6 +74,7 @@ message FolderInfo {
   string path = 2;
   string access = 3;
   bool paused = 4;
+  bool unavailable = 5;
 }
 message ListFoldersResponse { repeated FolderInfo folders = 1; }
 message AddFolderRequest { string path = 1; }

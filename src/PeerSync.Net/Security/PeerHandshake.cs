@@ -28,6 +28,8 @@ internal sealed class PeerHandshakeOptions
 /// <summary>Implements the same Hello transcript and direction-bound folder proof on each transport.</summary>
 internal static class PeerHandshake
 {
+    internal const ulong BlockProgress = 1UL << 17;
+    internal const ulong TcpControlBlocks = 1UL << 16;
     internal static async ValueTask<(PeerAuthenticationContext Authentication, Hello RemoteHello,
         List<AuthenticatedFolder> Folders)> AuthenticateAsync(PeerFrameStream control,
         PeerHandshakeOptions options, ReadOnlyMemory<byte> localDeviceId,
@@ -52,6 +54,8 @@ internal static class PeerHandshake
     internal static Hello CreateLocalHello(PeerHandshakeOptions options, ReadOnlySpan<byte> deviceId)
     {
         Hello hello = options.CreateHello().Clone();
+        hello.Capabilities |= BlockProgress;
+        if (options.Transport == DiagnosticTransport.Tcp) hello.Capabilities |= TcpControlBlocks;
         hello.DeviceId = ByteString.CopyFrom(deviceId);
         hello.DeviceName = options.DeviceName;
         hello.ClientVersion = options.ClientVersion;

@@ -65,7 +65,7 @@ public sealed partial class FileApplier
                     using (var borrowed = new SafeFileHandle(file.DangerousGetHandle(), ownsHandle: false))
                     using (var stream = new FileStream(borrowed, FileAccess.ReadWrite, 0, isAsync: false))
                     {
-                        await new ChunkAssembler(tree, index, journal).AssembleAsync(source, stream,
+                        await new ChunkAssembler(tree, index, journal, Policy).AssembleAsync(source, stream,
                             routes.FetchAsync, token).ConfigureAwait(false);
                         stream.Flush(flushToDisk: true);
                     }
