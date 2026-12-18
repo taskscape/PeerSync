@@ -65,39 +65,85 @@ public sealed partial class DirectorySnapshotCaptureTests
             [source], DateTime.UtcNow.Ticks, Token);
         using var published = new PublishedBlocks(Root, producer);
         using var journal = new DiagnosticJournal(Path.Combine(fixture, "metadata-yield-logs"), "metadata-fetch", debugEnabled: true);
-        async ValueTask<ReadOnlyMemory<byte>> Fetch(ReadOnlyMemory<byte> peer, ReadOnlyMemory<byte> hash, int length, CancellationToken token)
-        {
-            await Task.Delay(TimeSpan.FromMilliseconds(50), token);
-            return published.TryRead(hash.Span, length, token)
-                ?? throw new IOException("Expected metadata block is unavailable.");
-        }
-        var worker = new DirectoryMetadataWorker(MetadataRoot, receiver, keys, MetadataDevice,
-            TimeProvider.System, Fetch, journal) { PassDeadline = TimeSpan.FromSeconds(1) };
+        ValueTask<ReadOnlyMemory<byte>> Fetch(ReadOnlyMemory<byte> peer, ReadOnlyMemory<byte> hash, int length, CancellationToken token)
+            => ValueTask.FromResult<ReadOnlyMemory<byte>>(published.TryRead(hash.Span, length, token)
+                ?? throw new IOException("Expected metadata block is unavailable."));
 
-        var timer = System.Diagnostics.Stopwatch.StartNew();
+        // Expire the pass only after the root page commits, regardless of disk speed.
+        var clock = new MetadataDeadlineClock();
+        var worker = new DirectoryMetadataWorker(MetadataRoot, receiver, keys, MetadataDevice, clock, Fetch, journal)
+        {
+            PassDeadline = TimeSpan.FromSeconds(1),
+            Checkpoint = stage => { if (stage == "metadata-graph-progress") clock.ExpireDeadline(); }
+        };
+
+        long started = clock.GetTimestamp();
         var first = await worker.RunAsync(token: Token);
-        timer.Elapsed.ShouldBeLessThan(TimeSpan.FromSeconds(3));
+        clock.GetElapsedTime(started).ShouldBe(TimeSpan.FromSeconds(1));
         first.Visited.ShouldBe(1);
         first.Completed.ShouldBe(0);
         first.Deferred.ShouldBe(0);
+        first.NextTicks.ShouldBe(clock.GetUtcNow().UtcTicks);
         var pending = receiver.ReadDirectoryMetadataSource(source.SourceId)!;
         pending.Attempts.ShouldBe(0);
         pending.NextTicks.ShouldBeNull();
         receiver.ReadDirectoryGraph(source.SourceId)!.Complete.ShouldBeFalse();
+        receiver.ReadDirectoryGraphWork(source.SourceId)!.Kind.ShouldBe(DirectoryGraphWorkKind.Record);
         string log = File.ReadAllText(Path.Combine(fixture, "metadata-yield-logs", "debug.jsonl"));
         log.ShouldContain("directory.graph_yielded");
         log.ShouldNotContain("directory.graph_failed");
         log.ShouldContain("directory.metadata_progress");
 
-        // The one-second pass above verifies yielding and no failure backoff.
-        // Resume its durable graph with the normal production pass budget;
-        // loaded CI disks need more than ten one-second slices to drain it.
+        // Resume from the committed page with the production clock and pass budget.
         var drain = new DirectoryMetadataWorker(MetadataRoot, receiver, keys, MetadataDevice,
             TimeProvider.System, Fetch, journal);
         for (int pass = 0; pass < 10 && receiver.ReadDirectoryMetadataSource(source.SourceId) is not null; pass++)
             (await drain.RunAsync(token: Token)).Deferred.ShouldBe(0);
         receiver.ReadDirectoryMetadataSource(source.SourceId).ShouldBeNull();
         receiver.ReadDirectoryGraph(source.SourceId)!.Complete.ShouldBeTrue();
+    }
+
+    [Fact]
+    public async Task MetadataPassExpiringBeforeFirstCommitSchedulesFailureBackoff()
+    {
+        WriteFiles("a");
+        await using var producer = await FolderIndex.OpenAsync(Database, Token);
+        var original = await PrepareProjection(producer, buildGraph: false);
+        var source = DirectoryMetadataSources.FromVersion(VersionView.Open(original, keys, device))!;
+        await using var receiver = await OpenMetadataReceiver(keys);
+        var clock = new MetadataDeadlineClock();
+        await receiver.AdmitDirectoryMetadataSourcesAsync(receiver.Meta.Find("_root-identity")!.Value!,
+            [source], clock.GetUtcNow().UtcTicks, Token);
+        using var published = new PublishedBlocks(Root, producer);
+        var worker = new DirectoryMetadataWorker(MetadataRoot, receiver, keys, MetadataDevice, clock,
+            (_, hash, length, token) => ValueTask.FromResult<ReadOnlyMemory<byte>>(published.TryRead(hash.Span, length, token)!))
+        {
+            PassDeadline = TimeSpan.FromSeconds(1),
+            Checkpoint = stage => { if (stage == "metadata-graph-before-progress") clock.ExpireDeadline(); }
+        };
+
+        var first = await worker.RunAsync(token: Token);
+        first.Deferred.ShouldBe(1);
+        var pending = receiver.ReadDirectoryMetadataSource(source.SourceId)!;
+        pending.Attempts.ShouldBe(1);
+        pending.NextTicks.ShouldBe(clock.GetUtcNow().AddSeconds(10).UtcTicks);
+        receiver.ReadDirectoryGraphWork(source.SourceId)!.Kind.ShouldBe(DirectoryGraphWorkKind.Page);
+    }
+
+    private sealed class MetadataDeadlineClock : TimeProvider
+    {
+        private readonly DateTimeOffset start = DateTimeOffset.UtcNow;
+        private TimeSpan elapsed;
+        private Action? expire;
+        public override long TimestampFrequency => TimeSpan.TicksPerSecond;
+        public override long GetTimestamp() => elapsed.Ticks;
+        public override DateTimeOffset GetUtcNow() => start + elapsed;
+        public override ITimer CreateTimer(TimerCallback callback, object? state, TimeSpan dueTime, TimeSpan period)
+        {
+            expire = () => { elapsed += dueTime; callback(state); };
+            return System.CreateTimer(callback, state, Timeout.InfiniteTimeSpan, Timeout.InfiniteTimeSpan);
+        }
+        internal void ExpireDeadline() => (expire ?? throw new InvalidOperationException("No metadata deadline scheduled."))();
     }
 
     [Fact]
