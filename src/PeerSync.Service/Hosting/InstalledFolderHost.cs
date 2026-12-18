@@ -48,6 +48,7 @@ internal sealed class InstalledFolderHost : IAsyncDisposable
     private readonly object pauseGate = new();
     private CancellationTokenSource? autoResumeStop;
     private Task? autoResumeTask;
+    private Task? startupRecovery;
     private string[] autoResumeIds = [];
     private int disposed;
 
@@ -148,6 +149,7 @@ internal sealed class InstalledFolderHost : IAsyncDisposable
         TransferThrottle? downloadThrottle = deviceSettings is { DownloadLimitBytesPerSec: > 0 }
             ? new(deviceSettings.DownloadLimitBytesPerSec) : null;
         var folders = new List<FolderRuntime>();
+        var unavailable = new List<string>();
         var folderGate = new object();
         try
         {
@@ -191,11 +193,12 @@ internal sealed class InstalledFolderHost : IAsyncDisposable
                     index = null; keys = null; scanner = null; transport = null; registration = null;
                     diagnostics?.TryWrite(new("service.folder_engine_ready", "folder_host") { ItemsChanged = folders.Count });
                 }
-                catch (Exception error) when (error is IOException or UnauthorizedAccessException or InvalidOperationException
-                    or System.Security.Cryptography.CryptographicException or ArgumentException)
+                catch (Exception error) when (IsFolderOpenFailure(error))
                 {
+                    if (CanRetryOpen(error)) unavailable.Add(Convert.ToHexString(descriptor.Id));
                     diagnostics?.TryWrite(new("service.folder_engine_failed", "folder_host")
-                    { Level = DiagnosticLevel.Error, ErrorCode = error.GetType().Name, Exception = error, HResult = error.HResult });
+                    { Level = DiagnosticLevel.Error, FolderFingerprint = DiagnosticFingerprint.FromId(descriptor.Id),
+                        ErrorCode = error.GetType().Name, Exception = error, HResult = error.HResult });
                 }
                 finally
                 {
@@ -212,6 +215,8 @@ internal sealed class InstalledFolderHost : IAsyncDisposable
             diagnostics?.TryWrite(new("service.folder_host_ready", "folder_host") { ItemsChanged = folders.Count });
             InstalledFolderHost host = new(state, folders, status, diagnostics, network, statePath, actorSid,
                 ownDevice, certificate, deviceSettings, uploadThrottle, downloadThrottle, folderGate, timeProvider);
+            if (unavailable.Count != 0)
+                host.startupRecovery = host.ResumePendingAsync(unavailable, actorSid, startup: true, host.stopping.Token);
             uploadThrottle = null; downloadThrottle = null;
             return host;
         }
@@ -254,6 +259,14 @@ internal sealed class InstalledFolderHost : IAsyncDisposable
         lock (folderGate) return folders.FirstOrDefault(folder => folder.Id.Span.SequenceEqual(id));
     }
 
+    private static bool IsFolderOpenFailure(Exception error) => CanRetryOpen(error)
+        || error is IOException or InvalidOperationException or CryptographicException or ArgumentException
+            or InvalidDataException or Microsoft.Data.Sqlite.SqliteException;
+
+    private static bool CanRetryOpen(Exception error) => error is IOException and not FolderIdentityMismatchException
+        or UnauthorizedAccessException or TimeoutException or System.ComponentModel.Win32Exception
+        or Microsoft.Data.Sqlite.SqliteException { SqliteErrorCode: 5 or 6 or 10 or 13 or 14 };
+
     private FolderDescriptor FindDescriptor(string selector)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(selector);
@@ -279,6 +292,7 @@ internal sealed class InstalledFolderHost : IAsyncDisposable
         try
         {
             FolderDescriptor descriptor = FindDescriptor(selector);
+            CancelPendingResume(descriptor.Id);
             return await PauseFolderCoreAsync(descriptor, requestingActorSid, requestStop.Token).ConfigureAwait(false);
         }
         finally { addGate.Release(); }
@@ -372,16 +386,22 @@ internal sealed class InstalledFolderHost : IAsyncDisposable
         }
     }
 
+    private void CancelPendingResume(byte[] folderId)
+    {
+        string id = Convert.ToHexString(folderId);
+        lock (pauseGate) autoResumeIds = autoResumeIds.Where(item => item != id).ToArray();
+    }
+
     internal async Task RemoveFolderAsync(string selector, string requestingActorSid,
         CancellationToken cancellationToken)
     {
-        FolderDescriptor descriptor = FindDescriptor(selector);
-        if (!descriptor.Paused)
-            descriptor = await PauseFolderAsync(selector, requestingActorSid, cancellationToken).ConfigureAwait(false);
         using var requestStop = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, stopping.Token);
         await addGate.WaitAsync(requestStop.Token).ConfigureAwait(false);
         try
         {
+            FolderDescriptor descriptor = FindDescriptor(selector);
+            CancelPendingResume(descriptor.Id);
+            await PauseFolderCoreAsync(descriptor, requestingActorSid, requestStop.Token).ConfigureAwait(false);
             await state.RemoveFolderAsync(descriptor.Id, requestingActorSid, requestStop.Token).ConfigureAwait(false);
             RemoveFolderMarkerIfOwned(descriptor.Path, descriptor.Id);
             diagnostics?.TryWrite(new("service.folder_removed", "folder_host") { ItemsChanged = 1 });
@@ -414,17 +434,58 @@ internal sealed class InstalledFolderHost : IAsyncDisposable
         return active.Length;
     }
 
+    // A failed startup leaves the user's requested state intact. Recheck it under
+    // the same gate as Pause/Remove so an old retry cannot undo a later decision.
+    private async Task ResumePendingAsync(List<string> pending, string actor, bool startup, CancellationToken token)
+    {
+        int delay = startup ? 10 : 0;
+        try
+        {
+            while (pending.Count != 0)
+            {
+                if (delay != 0)
+                    await Task.Delay(TimeSpan.FromSeconds(delay), timeProvider ?? TimeProvider.System, token).ConfigureAwait(false);
+                delay = Math.Clamp(delay * 2, 10, 600);
+                var failed = new List<string>();
+                foreach (string id in pending)
+                {
+                    await addGate.WaitAsync(token).ConfigureAwait(false);
+                    try
+                    {
+                        FolderDescriptor descriptor;
+                        try { descriptor = FindDescriptor(id); }
+                        catch (KeyNotFoundException) { continue; }
+                        if (startup && descriptor.Paused) continue;
+                        if (!startup)
+                        {
+                            lock (pauseGate) if (!autoResumeIds.Contains(id, StringComparer.Ordinal)) continue;
+                        }
+                        await ResumeFolderCoreAsync(descriptor, actor, token).ConfigureAwait(false);
+                    }
+                    catch (OperationCanceledException) when (token.IsCancellationRequested) { throw; }
+                    catch (Exception error) when (error is not OutOfMemoryException)
+                    {
+                        bool retry = CanRetryOpen(error);
+                        if (retry) failed.Add(id);
+                        diagnostics?.TryWrite(new(startup ? "service.folder_reopen_failed" : "service.auto_resume_failed", "folder_host")
+                        { Level = DiagnosticLevel.Error, FolderFingerprint = DiagnosticFingerprint.FromId(Convert.FromHexString(id)),
+                            ErrorCode = error.GetType().Name, Exception = error, HResult = error.HResult,
+                            RetryInMilliseconds = retry ? delay * 1000 : null });
+                    }
+                    finally { addGate.Release(); }
+                }
+                pending = failed;
+            }
+        }
+        catch (OperationCanceledException) when (token.IsCancellationRequested) { }
+    }
+
     private async Task ResumeAfterDelayAsync(string[] ids, long seconds, string actor, CancellationTokenSource stop)
     {
         try
         {
-            await Task.Delay(TimeSpan.FromSeconds(seconds), stop.Token).ConfigureAwait(false);
-            foreach (string id in ids)
-            {
-                stop.Token.ThrowIfCancellationRequested();
-                try { await ResumeFolderAsync(id, actor, stop.Token).ConfigureAwait(false); }
-                catch (KeyNotFoundException) { }
-            }
+            await Task.Delay(TimeSpan.FromSeconds(seconds), timeProvider ?? TimeProvider.System, stop.Token).ConfigureAwait(false);
+            await ResumePendingAsync([.. ids], actor, startup: false, stop.Token).ConfigureAwait(false);
         }
         catch (OperationCanceledException) when (stop.IsCancellationRequested) { }
         catch (Exception error)
@@ -678,8 +739,10 @@ internal sealed class InstalledFolderHost : IAsyncDisposable
         bool markerCreated = false;
         try
         {
+            byte[] id = keys.FolderId();
             var registered = state.ListFolders();
-            if (registered.Any(item => string.Equals(item.Path, root, StringComparison.OrdinalIgnoreCase)))
+            if (registered.Any(item => item.Id.AsSpan().SequenceEqual(id)
+                || string.Equals(item.Path, root, StringComparison.OrdinalIgnoreCase)))
                 throw new FolderAlreadyRegisteredException();
             RequireAvailableSlot(registered.Count(item => !item.Paused));
             string auditActor = requestingActorSid ?? actorSid;
@@ -706,21 +769,14 @@ internal sealed class InstalledFolderHost : IAsyncDisposable
         {
             if (descriptor is not null)
             {
-                FolderRuntime? added = null;
-                lock (folderGate)
+                if (runtime is not null)
                 {
-                    added = folders.FirstOrDefault(folder => folder.Keys.FolderId().AsSpan().SequenceEqual(descriptor.Id));
-                    if (added is not null) folders.Remove(added);
+                    lock (folderGate) folders.Remove(runtime);
+                    try { await StopFolderSchedulerAsync(runtime).ConfigureAwait(false); }
+                    finally { await runtime.DisposeAsync().ConfigureAwait(false); }
                 }
-                if (added is not null)
-                {
-                    await StopFolderSchedulerAsync(added).ConfigureAwait(false);
-                    await added.DisposeAsync().ConfigureAwait(false);
-                }
-                else if (runtime is not null) await runtime.DisposeAsync().ConfigureAwait(false);
                 await state.RemoveFolderAsync(descriptor.Id, requestingActorSid ?? actorSid, CancellationToken.None).ConfigureAwait(false);
             }
-            else if (runtime is not null) await runtime.DisposeAsync().ConfigureAwait(false);
             if (markerCreated && descriptor is not null) RemoveFolderMarkerIfOwned(root, descriptor.Id);
             throw;
         }
@@ -763,6 +819,8 @@ internal sealed class InstalledFolderHost : IAsyncDisposable
 
     private static bool EnsureFolderMarker(string root, byte[] folderId)
     {
+        // Creating .psp must not turn a missing share into an empty sync root.
+        if (!Directory.Exists(root)) throw new DirectoryNotFoundException("The selected folder does not exist.");
         string privateDirectory = Path.Combine(root, ".psp");
         Directory.CreateDirectory(privateDirectory);
         if ((File.GetAttributes(privateDirectory) & FileAttributes.ReparsePoint) != 0)
@@ -927,6 +985,7 @@ internal sealed class InstalledFolderHost : IAsyncDisposable
         status.Resumed -= OnResumed;
         status.NetworkChanged -= OnNetworkChanged;
         stopping.Cancel();
+        if (startupRecovery is not null) await startupRecovery.ConfigureAwait(false);
         Task? pendingAutoResume;
         lock (pauseGate) { autoResumeStop?.Cancel(); pendingAutoResume = autoResumeTask; }
         if (pendingAutoResume is not null) await pendingAutoResume.ConfigureAwait(false);
@@ -997,7 +1056,7 @@ internal sealed class InstalledFolderHost : IAsyncDisposable
     internal sealed class ActiveFolderLimitException() : InvalidOperationException(
         $"At most {MessageValidator.MaximumAnnouncedFolders} folders can be active. Pause another folder before adding or resuming one.");
 
-    internal sealed class FolderAlreadyRegisteredException() : InvalidOperationException("This folder path is already registered.");
+    internal sealed class FolderAlreadyRegisteredException() : InvalidOperationException("This folder identity or path is already registered.");
 
     internal sealed class FolderIdentityMismatchException() : IOException(
         "This folder contains PeerSync metadata from a different sync setup, possibly left after reinstalling or resetting PeerSync.\n\n"

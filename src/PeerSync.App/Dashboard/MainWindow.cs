@@ -173,8 +173,7 @@ internal sealed partial class MainWindow : Window, IDisposable
     {
         using var client = ControlStatusClient.CreateForInstalledService();
         var folders = await client.ListFoldersAsync();
-        foreach (var folder in folders.Folders.Where(folder => folder.Paused))
-            await client.ResumeFolderAsync(folder.FolderId);
+        await DashboardController.ResumeAllAsync(folders.Folders, id => client.ResumeFolderAsync(id));
     }
 
     private async Task RestoreSelectedAsync(bool copy)

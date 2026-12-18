@@ -16,6 +16,7 @@ using PeerSync.Service.Control;
 using PeerSync.Service.Events;
 using PeerSync.Service.Hosting;
 using PeerSync.Storage.FolderDb;
+using PeerSync.Storage.StateDb;
 using Shouldly;
 using Xunit;
 
@@ -273,6 +274,75 @@ public sealed class ControlStatusPipeTests : IDisposable
     }
 
     [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task JoiningTheSameIdentityElsewherePreservesOriginalRegistration(bool paused)
+    {
+        using var identity = WindowsIdentity.GetCurrent();
+        string first = Directory.CreateDirectory(Path.Combine(fixture, "original")).FullName;
+        string second = Directory.CreateDirectory(Path.Combine(fixture, "other")).FullName;
+        string statePath = Path.Combine(fixture, "state.db");
+        var runtime = new ControlStatusRuntime();
+        await using var folderHost = await InstalledFolderHost.StartForTestAsync(statePath, Device(10),
+            identity.User!.Value, runtime, cancellationToken: Token);
+        runtime.AttachFolderHost(folderHost);
+        string pipe = Pipe;
+        await using var api = await ControlApiHost.StartFixtureAsync(pipe, runtime, [identity.User!], cancellationToken: Token);
+        using var client = Client(pipe, identity.User!);
+        var original = await client.JoinFolderAsync(keys.ExportText(), first, Token);
+        if (paused) await client.PauseFolderAsync(original.FolderId, Token);
+
+        var error = await Should.ThrowAsync<RpcException>(() => client.JoinFolderAsync(keys.ExportReadOnlyText(), second, Token));
+        error.StatusCode.ShouldBe(StatusCode.AlreadyExists);
+        var saved = (await client.ListFoldersAsync(Token)).Folders.Single();
+        saved.Path.ShouldBe(first);
+        saved.Access.ShouldBe(original.Access);
+        saved.Paused.ShouldBe(paused);
+        folderHost.HasActiveFolders.ShouldBe(!paused);
+        File.Exists(Path.Combine(second, ".psp", "id")).ShouldBeFalse();
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task LockedMarkerIsIsolatedAndCanReopenAfterStartup(bool manual)
+    {
+        using var identity = WindowsIdentity.GetCurrent();
+        string actor = identity.User!.Value;
+        string first = Directory.CreateDirectory(Path.Combine(fixture, "a")).FullName;
+        string second = Directory.CreateDirectory(Path.Combine(fixture, "b")).FullName;
+        string statePath = Path.Combine(fixture, "state.db");
+        using var other = FolderKeys.CreateNew();
+        await using (var state = await StateStore.OpenAsync(statePath, cancellationToken: Token))
+        {
+            await state.RegisterFolderAsync(keys, first, new(), actor, cancellationToken: Token);
+            await state.RegisterFolderAsync(other, second, new(), actor, cancellationToken: Token);
+        }
+        string marker = Path.Combine(Directory.CreateDirectory(Path.Combine(first, ".psp")).FullName, "id");
+        await File.WriteAllBytesAsync(marker, keys.FolderId(), Token);
+        using var locked = File.Open(marker, FileMode.Open, FileAccess.Read, FileShare.None);
+        var runtime = new ControlStatusRuntime();
+        await using var folderHost = await InstalledFolderHost.StartForTestAsync(statePath, Device(10),
+            actor, runtime, cancellationToken: Token);
+        runtime.AttachFolderHost(folderHost);
+        string pipe = Pipe;
+        await using var api = await ControlApiHost.StartFixtureAsync(pipe, runtime, [identity.User!], cancellationToken: Token);
+        using var client = Client(pipe, identity.User!);
+        using var deadline = CancellationTokenSource.CreateLinkedTokenSource(Token);
+        deadline.CancelAfter(TimeSpan.FromSeconds(20));
+        await using var events = client.WatchControlEventsAsync(deadline.Token).GetAsyncEnumerator(deadline.Token);
+        (await events.MoveNextAsync()).ShouldBeTrue();
+        events.Current.Folders.Single(f => f.Path == first).Unavailable.ShouldBeTrue();
+        events.Current.Folders.Single(f => f.Path == second).Unavailable.ShouldBeFalse();
+        (await client.ListFoldersAsync(Token)).Folders.Single(f => f.Path == first).Unavailable.ShouldBeTrue();
+        locked.Dispose();
+        if (manual) await client.ResumeFolderAsync(first, Token);
+        while (folderHost.FindRuntime(keys.FolderId()) is null) await Task.Delay(20, deadline.Token);
+        (await client.ListFoldersAsync(Token)).Folders.ShouldAllBe(f => !f.Paused && !f.Unavailable);
+        folderHost.ResolveFolder(second).Path.ShouldBe(second);
+    }
+
+    [Theory]
     [InlineData(true)]
     [InlineData(false)]
     public async Task OneScanFailureDoesNotSkipOtherFoldersAfterResumeOrNetworkChange(bool resume)
@@ -304,6 +374,56 @@ public sealed class ControlStatusPipeTests : IDisposable
         };
         if (resume) runtime.NotifyResumed(); else runtime.NotifyNetworkChanged();
         await Task.WhenAll(failed.Task, completed.Task).WaitAsync(TimeSpan.FromSeconds(10), Token);
+    }
+
+    [Fact]
+    public async Task MissingRootStaysUnavailableUntilTheOriginalDirectoryReturns()
+    {
+        using var identity = WindowsIdentity.GetCurrent();
+        string actor = identity.User!.Value;
+        string root = Directory.CreateDirectory(Path.Combine(fixture, "share")).FullName;
+        string moved = Path.Combine(fixture, "offline");
+        string statePath = Path.Combine(fixture, "state.db");
+        await File.WriteAllTextAsync(Path.Combine(root, "keep.txt"), "keep", Token);
+        await using (var state = await StateStore.OpenAsync(statePath, cancellationToken: Token))
+            await state.RegisterFolderAsync(keys, root, new(), actor, cancellationToken: Token);
+        Directory.Move(root, moved);
+
+        await using var host = await InstalledFolderHost.StartForTestAsync(statePath, Device(10),
+            actor, new ControlStatusRuntime(), cancellationToken: Token);
+        Directory.Exists(root).ShouldBeFalse();
+        host.HasActiveFolders.ShouldBeFalse();
+        await Should.ThrowAsync<DirectoryNotFoundException>(() => host.ResumeFolderAsync(root, actor, Token));
+        Directory.Exists(root).ShouldBeFalse();
+        host.GetFolderDescriptor(root).Paused.ShouldBeFalse();
+
+        Directory.Move(moved, root);
+        await host.ResumeFolderAsync(root, actor, Token);
+        host.ResolveFolder(root).Path.ShouldBe(root);
+        (await File.ReadAllTextAsync(Path.Combine(root, "keep.txt"), Token)).ShouldBe("keep");
+    }
+
+    [Fact]
+    public async Task TimedResumeRetriesOnlyTheUnavailableFolder()
+    {
+        using var identity = WindowsIdentity.GetCurrent();
+        string actor = identity.User!.Value;
+        string a = Directory.CreateDirectory(Path.Combine(fixture, "a")).FullName;
+        string b = Directory.CreateDirectory(Path.Combine(fixture, "b")).FullName;
+        await using var host = await InstalledFolderHost.StartForTestAsync(Path.Combine(fixture, "state.db"),
+            Device(10), actor, new ControlStatusRuntime(), cancellationToken: Token);
+        await host.AddFolderAsync(FolderKeys.CreateNew(), a, actor, Token);
+        await host.AddFolderAsync(FolderKeys.CreateNew(), b, actor, Token);
+        using var locked = File.Open(Path.Combine(a, ".psp", "id"), FileMode.Open, FileAccess.Read, FileShare.None);
+        await host.PauseAllAsync(1, actor, Token);
+        await Until(() => host.HasActiveFolders);
+        var healthy = host.ResolveFolder(b);
+        host.GetFolderDescriptor(a).Paused.ShouldBeTrue();
+        locked.Dispose();
+        using var deadline = CancellationTokenSource.CreateLinkedTokenSource(Token);
+        deadline.CancelAfter(TimeSpan.FromSeconds(20));
+        while (host.GetFolderDescriptor(a).Paused) await Task.Delay(50, deadline.Token);
+        host.ResolveFolder(b).ShouldBeSameAs(healthy);
     }
 
     [Fact]

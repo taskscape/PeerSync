@@ -50,7 +50,7 @@ public sealed class DiagnosticJournal : IDisposable
     public bool DebugEnabled { get; }
     public string RunId => runId;
     public long DroppedEvents => Interlocked.Read(ref droppedEvents);
-    /// <summary>In-process, best-effort metadata feed for local status surfaces.</summary>
+    /// <summary>Validated metadata feed, independent of local file availability.</summary>
     public event Action<DiagnosticEvent, DateTime>? EntryWritten;
 
     /// <summary>Best effort engine diagnostics. Strict Write remains available for validation tools.</summary>
@@ -109,6 +109,19 @@ public sealed class DiagnosticJournal : IDisposable
             remotePort = entry.RemotePort,
         }, Json);
         if (line.Length > 4095) throw new ArgumentException("Diagnostic event exceeds the record limit.", nameof(entry));
+        try { AppendLine(line, occurredUtc); }
+        catch (Exception error) when (error is IOException or UnauthorizedAccessException)
+        {
+            // Preserve strict Write and TryWrite's drop counter. A locked journal
+            // must not suppress the exception log or in-process subscribers.
+            Publish(entry, occurredUtc);
+            throw;
+        }
+        Publish(entry, occurredUtc);
+    }
+
+    private void AppendLine(byte[] line, DateTime occurredUtc)
+    {
         lock (gate)
         {
             ObjectDisposedException.ThrowIf(disposed, this);
@@ -126,6 +139,10 @@ public sealed class DiagnosticJournal : IDisposable
                 SweepExpiredAndSchedule();
             }
         }
+    }
+
+    private void Publish(DiagnosticEvent entry, DateTime occurredUtc)
+    {
         if (exceptions is not null && entry.Exception is not null
             && entry.Level is DiagnosticLevel.Warning or DiagnosticLevel.Error)
             exceptions.TryAppend(new DateTimeOffset(occurredUtc), component, runId, Environment.ProcessId,

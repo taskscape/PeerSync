@@ -5,6 +5,7 @@ using System.Reflection;
 using System.Runtime.InteropServices;
 using System.Text;
 using System.Text.RegularExpressions;
+using PeerSync.Core.Keys;
 
 namespace PeerSync.Core.Diagnostics;
 
@@ -258,6 +259,30 @@ public sealed partial class ExceptionLog : IDisposable
     {
         if (text.Length == 0) return text;
         text = PrivateKeyPattern().Replace(text, "[redacted-private-key]");
+        // Check the same spelling variants accepted by the key parser. Validate
+        // grouped candidates so ordinary prose containing spaces is not masked.
+        StringBuilder? result = null;
+        int copied = 0;
+        for (int start = 0; start <= text.Length - KeyText.MinEncodedLength; start++)
+        {
+            if (text[start] is not ('A' or 'a' or 'B' or 'b' or 'F' or 'f')) continue;
+            int symbols = text[start] is 'B' or 'b' ? KeyText.MaxEncodedLength : KeyText.MinEncodedLength;
+            int end = start;
+            while (end < text.Length && end - start < KeyText.MaxInputLength && symbols > 0)
+            {
+                char c = text[end++];
+                if (c == '-' || char.IsWhiteSpace(c)) continue;
+                if (c is not (>= 'A' and <= 'Z' or >= 'a' and <= 'z' or >= '2' and <= '7')) break;
+                symbols--;
+            }
+            if (symbols != 0 || !KeyText.TryDecode(text.AsSpan(start, end - start), out var decoded)) continue;
+            decoded.Dispose();
+            (result ??= new StringBuilder()).Append(text, copied, start - copied).Append("[redacted-folder-key]");
+            copied = end;
+            start = end - 1;
+        }
+        if (result is not null) text = result.Append(text, copied, text.Length - copied).ToString();
+        // Also mask contiguous key-like strings with a damaged checksum.
         return FolderKeyPattern().Replace(text, "[redacted-folder-key]");
     }
 
@@ -338,7 +363,7 @@ public sealed partial class ExceptionLog : IDisposable
             && body[11..].SequenceEqual(segment.ToString(CultureInfo.InvariantCulture));
     }
 
-    [GeneratedRegex(@"\b[ABF][A-Z2-7]{54,104}\b", RegexOptions.CultureInvariant)]
+    [GeneratedRegex(@"\b[ABF][A-Z2-7]{54,105}\b", RegexOptions.CultureInvariant | RegexOptions.IgnoreCase)]
     private static partial Regex FolderKeyPattern();
 
     [GeneratedRegex(@"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----.*?-----END [A-Z0-9 ]*PRIVATE KEY-----", RegexOptions.CultureInvariant | RegexOptions.Singleline)]

@@ -7,8 +7,9 @@ namespace PeerSync.Core.Keys;
 public static class KeyText
 {
     private const string Alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZ234567";
-    private const int MaxEncodedLength = 106;
-    private const int MaxInputLength = 4096;
+    internal const int MinEncodedLength = 55;
+    internal const int MaxEncodedLength = 106;
+    internal const int MaxInputLength = 4096;
 
     public static string Encode(FolderKeyKind kind, ReadOnlySpan<byte> payload)
     {

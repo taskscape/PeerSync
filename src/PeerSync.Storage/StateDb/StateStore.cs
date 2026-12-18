@@ -67,9 +67,10 @@ public sealed class StateStore : IAsyncDisposable
                 command.CommandText = """
                     INSERT INTO folders (id,path,path_key,access_level,protected_key,settings_json,paused)
                     VALUES ($id,$path,$pathkey,$access,$key,$settings,$paused)
-                    ON CONFLICT(id) DO UPDATE SET path=excluded.path,path_key=excluded.path_key,
+                    ON CONFLICT(id) DO UPDATE SET path=excluded.path,
                       access_level=excluded.access_level,protected_key=excluded.protected_key,
-                      settings_json=excluded.settings_json,paused=excluded.paused;
+                      settings_json=excluded.settings_json,paused=excluded.paused
+                    WHERE folders.path_key=excluded.path_key;
                     """;
                 command.Parameters.AddWithValue("$id", id);
                 command.Parameters.AddWithValue("$path", root);
@@ -78,7 +79,8 @@ public sealed class StateStore : IAsyncDisposable
                 command.Parameters.AddWithValue("$key", blob);
                 command.Parameters.AddWithValue("$settings", json);
                 command.Parameters.AddWithValue("$paused", paused ? 1 : 0);
-                command.ExecuteNonQuery();
+                if (command.ExecuteNonQuery() != 1)
+                    throw new InvalidOperationException("The folder identity is already registered at another path.");
                 Audit(connection, transaction, "folder-register", actorSid, id);
                 return new FolderDescriptor(id.ToArray(), root, protectedKey.Kind, FolderSettings.FromJson(json), paused);
             }, cancellationToken).ConfigureAwait(false);

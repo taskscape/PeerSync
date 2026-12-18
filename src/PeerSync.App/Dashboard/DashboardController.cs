@@ -2,6 +2,7 @@ using Grpc.Core;
 using System.ComponentModel;
 using System.IO;
 using PeerSync.Control.Contracts;
+using PeerSync.Control.Contracts.V1;
 using PeerSync.Core.Diagnostics;
 
 namespace PeerSync.App.Dashboard;
@@ -11,6 +12,25 @@ internal sealed class DashboardController(DashboardViewModel model,
     Func<ControlStatusClient> connect,
     DiagnosticJournal? diagnostics = null)
 {
+    internal static async Task ResumeAllAsync(IEnumerable<FolderInfo> folders,
+        Func<string, Task> resume)
+    {
+        int failures = 0;
+        RpcException? first = null;
+        foreach (var folder in folders.Where(folder => folder.Paused || folder.Unavailable))
+        {
+            try { await resume(folder.FolderId).ConfigureAwait(false); }
+            catch (RpcException error) when (error.StatusCode is StatusCode.FailedPrecondition
+                or StatusCode.NotFound or StatusCode.Internal or StatusCode.ResourceExhausted)
+            {
+                failures++;
+                first ??= error;
+            }
+        }
+        if (first is not null)
+            throw new IOException($"Could not resume {failures} {(failures == 1 ? "folder" : "folders")}. {first.Status.Detail}", first);
+    }
+
     internal async Task RunAsync(CancellationToken cancellationToken)
     {
         int failures = 0;

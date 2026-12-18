@@ -7,14 +7,28 @@ namespace PeerSync.Service.Update;
 
 /// <summary>Downloads an authenticated offer into a service-writable pending slot.</summary>
 internal sealed class UpdateDownloader(HttpClient client, string updatesRoot, Version installedVersion,
-    TimeProvider? clock = null)
+    TimeProvider? clock = null, TimeSpan? readTimeout = null)
 {
     private readonly TimeProvider clock = clock ?? TimeProvider.System;
+    private readonly TimeSpan idleLimit = readTimeout ?? TimeSpan.FromMinutes(1);
 
     internal async Task<bool> CheckOnceAsync(UpdatePolicy policy, CancellationToken cancellationToken)
     {
         if (!policy.Enabled) return false;
-        string root = Path.GetFullPath(updatesRoot);
+        // ResponseHeadersRead finishes the HTTP request before we consume the
+        // body. Carry the overall deadline through both downloads and staging.
+        using var deadline = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        deadline.CancelAfter(client.Timeout == Timeout.InfiniteTimeSpan ? TimeSpan.FromMinutes(30) : client.Timeout);
+        try { return await DownloadAsync(policy, deadline.Token).ConfigureAwait(false); }
+        catch (OperationCanceledException error) when (!cancellationToken.IsCancellationRequested)
+        {
+            throw new TimeoutException("The update check exceeded its download or inactivity deadline.", error);
+        }
+    }
+
+    private async Task<bool> DownloadAsync(UpdatePolicy policy, CancellationToken cancellationToken)
+    {
+        string root = Path.TrimEndingDirectorySeparator(Path.GetFullPath(updatesRoot));
         Directory.CreateDirectory(root);
         if (Directory.EnumerateDirectories(root, "*.ready", SearchOption.TopDirectoryOnly).Any()) return false;
         byte[] envelope = await ReadBoundedAsync(policy.ManifestUrl, 32 * 1024, cancellationToken).ConfigureAwait(false);
@@ -35,7 +49,9 @@ internal sealed class UpdateDownloader(HttpClient client, string updatesRoot, Ve
             response.EnsureSuccessStatusCode();
             if (response.Content.Headers.ContentLength is { } announced && announced != offer.Size)
                 throw new InvalidDataException("Update setup length differs from the signed manifest.");
-            await using (var source = await response.Content.ReadAsStreamAsync(cancellationToken).ConfigureAwait(false))
+            using var idle = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+            idle.CancelAfter(idleLimit);
+            await using (var source = await response.Content.ReadAsStreamAsync(idle.Token).ConfigureAwait(false))
             await using (var output = new FileStream(setup, FileMode.CreateNew, FileAccess.Write, FileShare.None,
                 64 * 1024, FileOptions.WriteThrough | FileOptions.Asynchronous))
             using (var digest = IncrementalHash.CreateHash(HashAlgorithmName.SHA256))
@@ -45,7 +61,7 @@ internal sealed class UpdateDownloader(HttpClient client, string updatesRoot, Ve
                 {
                     long total = 0;
                     int read;
-                    while ((read = await source.ReadAsync(buffer, cancellationToken).ConfigureAwait(false)) != 0)
+                    while ((read = await ReadChunkAsync(source, buffer, idle).ConfigureAwait(false)) != 0)
                     {
                         total = checked(total + read);
                         if (total > offer.Size) throw new InvalidDataException("Update setup exceeds the signed size.");
@@ -62,6 +78,7 @@ internal sealed class UpdateDownloader(HttpClient client, string updatesRoot, Ve
             byte[] receipt = JsonSerializer.SerializeToUtf8Bytes(new
             { version = offer.Version.ToString(), stagedUtc = clock.GetUtcNow().UtcTicks });
             await WriteDurableAsync(Path.Combine(stage, "receipt.json"), receipt, cancellationToken).ConfigureAwait(false);
+            cancellationToken.ThrowIfCancellationRequested();
             Directory.Move(stage, ready);
             return true;
         }
@@ -83,16 +100,27 @@ internal sealed class UpdateDownloader(HttpClient client, string updatesRoot, Ve
         response.EnsureSuccessStatusCode();
         if (response.Content.Headers.ContentLength is { } announced && announced > limit)
             throw new InvalidDataException("Update manifest exceeds the size limit.");
-        await using var source = await response.Content.ReadAsStreamAsync(cancellationToken).ConfigureAwait(false);
+        using var idle = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        idle.CancelAfter(idleLimit);
+        await using var source = await response.Content.ReadAsStreamAsync(idle.Token).ConfigureAwait(false);
         using var destination = new MemoryStream();
         byte[] buffer = new byte[4096];
         int read;
-        while ((read = await source.ReadAsync(buffer, cancellationToken).ConfigureAwait(false)) != 0)
+        while ((read = await ReadChunkAsync(source, buffer, idle).ConfigureAwait(false)) != 0)
         {
             if (destination.Length + read > limit) throw new InvalidDataException("Update manifest exceeds the size limit.");
             destination.Write(buffer, 0, read);
         }
         return destination.ToArray();
+    }
+
+    private async ValueTask<int> ReadChunkAsync(Stream source, Memory<byte> buffer, CancellationTokenSource idle)
+    {
+        idle.CancelAfter(idleLimit);
+        int read = await source.ReadAsync(buffer, idle.Token).ConfigureAwait(false);
+        idle.CancelAfter(Timeout.InfiniteTimeSpan);
+        idle.Token.ThrowIfCancellationRequested();
+        return read;
     }
 
     private static void RequireDirectHttps(HttpResponseMessage response, Uri expected)

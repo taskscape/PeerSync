@@ -39,7 +39,8 @@ internal sealed class UpdatePoller : IAsyncDisposable
             catch (Exception error)
             {
                 journal.TryWrite(new("service.update_check_failed", "update")
-                { Level = DiagnosticLevel.Warning, ErrorCode = error.GetType().Name, HResult = error.HResult });
+                { Level = DiagnosticLevel.Warning, ErrorCode = error.GetType().Name, HResult = error.HResult,
+                    Exception = error });
             }
             try { await Task.Delay(TimeSpan.FromDays(1), token).ConfigureAwait(false); }
             catch (OperationCanceledException) when (token.IsCancellationRequested) { break; }

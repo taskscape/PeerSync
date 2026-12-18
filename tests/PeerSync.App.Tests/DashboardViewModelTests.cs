@@ -25,6 +25,45 @@ public sealed class DashboardViewModelTests
     }
 
     [Fact]
+    public async Task ResumeAllAttemptsHealthyFoldersBeforeReportingAnUnavailableOne()
+    {
+        var attempted = new List<string>();
+        FolderInfo[] folders = [
+            new() { FolderId = "locked", Unavailable = true },
+            new() { FolderId = "active" },
+            new() { FolderId = "paused", Paused = true },
+        ];
+        var error = await Should.ThrowAsync<IOException>(() => DashboardController.ResumeAllAsync(folders, id =>
+        {
+            attempted.Add(id);
+            return id == "locked"
+                ? Task.FromException(new RpcException(new Grpc.Core.Status(StatusCode.FailedPrecondition, "locked")))
+                : Task.CompletedTask;
+        }));
+        error.Message.ShouldContain("locked");
+        attempted.ShouldBe(["locked", "paused"]);
+    }
+
+    [Fact]
+    public async Task ResumeAllStillRetriesRegisteredFoldersWhenNewSlotsAreFull()
+    {
+        var attempted = new List<string>();
+        FolderInfo[] folders = [
+            new() { FolderId = "paused", Paused = true },
+            new() { FolderId = "offline", Unavailable = true },
+        ];
+        var error = await Should.ThrowAsync<IOException>(() => DashboardController.ResumeAllAsync(folders, id =>
+        {
+            attempted.Add(id);
+            return id == "paused"
+                ? Task.FromException(new RpcException(new Grpc.Core.Status(StatusCode.ResourceExhausted, "at capacity")))
+                : Task.CompletedTask;
+        }));
+        error.Message.ShouldContain("at capacity");
+        attempted.ShouldBe(["paused", "offline"]);
+    }
+
+    [Fact]
     public void PipeAccessDeniedOffersAccountAuthorization()
     {
         DashboardController.IsAuthorizationFailure(new IOException("pipe", new UnauthorizedAccessException())).ShouldBeTrue();

@@ -56,7 +56,7 @@ internal sealed class SettingsStore(string path)
                 }
                 return settings;
             }
-            catch (Exception exception) when (exception is IOException or JsonException or ValidationException)
+            catch (Exception exception) when (exception is IOException or InvalidDataException or JsonException or ValidationException)
             {
                 warnings?.WriteLine($"Ignoring unusable {Path.GetFileName(candidate)}: {exception.GetType().Name}.");
             }

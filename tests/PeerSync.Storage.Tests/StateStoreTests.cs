@@ -64,6 +64,25 @@ public sealed class StateStoreTests : IDisposable
     }
 
     [Fact]
+    public async Task RegisteringAnotherPathCannotReplaceAnExistingIdentity()
+    {
+        var token = TestContext.Current.CancellationToken;
+        await using var state = await StateStore.OpenAsync(DatabasePath, cancellationToken: token);
+        using var keys = FolderKeys.CreateNew();
+        using var readOnly = FolderKeys.FromText(keys.ExportReadOnlyText());
+        var original = await state.RegisterFolderAsync(keys, Path.Combine(root, "first"),
+            new() { KeepBothCopies = true }, Actor, paused: true, cancellationToken: token);
+        await Should.ThrowAsync<InvalidOperationException>(() => state.RegisterFolderAsync(readOnly,
+            Path.Combine(root, "second"), new(), Actor, cancellationToken: token));
+        var saved = state.ListFolders().Single();
+        saved.Path.ShouldBe(original.Path);
+        saved.Access.ShouldBe(original.Access);
+        saved.Settings.KeepBothCopies.ShouldBeTrue();
+        saved.Paused.ShouldBeTrue();
+        state.ReadAudit().Single().Action.ShouldBe("folder-register");
+    }
+
+    [Fact]
     public async Task EveryRoleIsProtectedRoundTrippedAndAuditedWithoutKeyMaterialInListings()
     {
         await using var state = await StateStore.OpenAsync(DatabasePath, cancellationToken: TestContext.Current.CancellationToken);

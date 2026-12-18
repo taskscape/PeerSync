@@ -98,15 +98,17 @@ public sealed class InitCommandTests : IDisposable
         System.Text.Json.JsonDocument.Parse(File.ReadAllText(path + ".bak")).RootElement.GetProperty("listenPort").GetInt32().ShouldBe(20001);
     }
 
-    [Fact]
-    public void SettingsStoreRecoversCorruptSettingsFromBackup()
+    [Theory]
+    [InlineData("{broken-json")]
+    [InlineData("null")]
+    public void SettingsStoreRecoversCorruptSettingsFromBackup(string contents)
     {
         Directory.CreateDirectory(Path.Combine(root, "config"));
         var path = Path.Combine(root, "config", "settings.json");
         var store = new SettingsStore(path);
         store.Save(new PeerSync.Core.Settings.DeviceSettings { ListenPort = 20002, DeviceCertificateThumbprint = FakePlatform.Thumbprint, ControlUserSids = [FakePlatform.UserSid.Value] });
         File.Copy(path, path + ".bak");
-        File.WriteAllText(path, "{broken-json");
+        File.WriteAllText(path, contents);
         using var warnings = new StringWriter();
 
         var recovered = store.ReadIfPresent(out var wasRecovered, warnings);

@@ -1,6 +1,7 @@
 using System.Net;
 using System.Net.Sockets;
 using PeerSync.Core.Diagnostics;
+using PeerSync.Core.Keys;
 using Shouldly;
 using Xunit;
 
@@ -58,6 +59,25 @@ public sealed class ExceptionLogTests : IDisposable
         text.ShouldNotContain("secret-token");
         text.ShouldNotContain("debug-marker-should-not-appear");
         text.ShouldContain("component: service");
+    }
+
+    [Theory]
+    [InlineData(FolderKeyKind.ReadWrite, 32)]
+    [InlineData(FolderKeyKind.ReadOnly, 64)]
+    [InlineData(FolderKeyKind.Encrypted, 32)]
+    public void ExceptionLogRedactsAllEncodedKeyForms(FolderKeyKind kind, int size)
+    {
+        string key = KeyText.Encode(kind, System.Security.Cryptography.RandomNumberGenerator.GetBytes(size));
+        string lower = key.ToLowerInvariant();
+        string grouped = lower.Insert(12, "-").Insert(27, " \t");
+        using var exceptions = new ExceptionLog(directory);
+        var error = new IOException($"Key={key}, lower={lower}, grouped={grouped}.");
+        error.Data["sample"] = grouped;
+        exceptions.Append(DateTimeOffset.UtcNow, "test", "run", 1, null,
+            new("test.failed", "test") { Level = DiagnosticLevel.Error, Exception = error });
+        string text = File.ReadAllText(Directory.GetFiles(directory, "*.log").Single());
+        text.ShouldContain("Key=[redacted-folder-key], lower=[redacted-folder-key], grouped=[redacted-folder-key].");
+        text.ShouldContain("data.sample: [redacted-folder-key]");
     }
 
     [Fact]

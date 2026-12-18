@@ -249,7 +249,7 @@ internal sealed partial class ControlStatusRpc(ControlStatusRuntime runtime, Con
         RpcException rpc => rpc,
         ControlRuntimeUnavailableException => new(new(StatusCode.Unavailable, "Folder management is unavailable.")),
         InstalledFolderHost.ActiveFolderLimitException => new(new(StatusCode.ResourceExhausted, error.Message)),
-        InstalledFolderHost.FolderAlreadyRegisteredException => new(new(StatusCode.AlreadyExists, "Folder path is already registered.")),
+        InstalledFolderHost.FolderAlreadyRegisteredException => new(new(StatusCode.AlreadyExists, "Folder identity or path is already registered.")),
         KeyNotFoundException => new(new(StatusCode.NotFound, "Folder was not found.")),
         ArgumentException or FormatException or ValidationException => new(new(StatusCode.InvalidArgument, "Invalid folder request.")),
         DirectoryNotFoundException => new(new(StatusCode.NotFound,

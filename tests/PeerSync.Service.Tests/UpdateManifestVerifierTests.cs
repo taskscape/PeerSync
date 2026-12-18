@@ -127,6 +127,45 @@ public sealed class UpdateManifestVerifierTests
         finally { DeleteOwnedFixture(root); }
     }
 
+    [Theory]
+    [InlineData(true, false)]
+    [InlineData(false, false)]
+    [InlineData(true, true)]
+    [InlineData(false, true)]
+    public async Task StalledResponseBodyTimesOutAndReleasesStaging(bool manifest, bool overall)
+    {
+        using var signer = Signer();
+        byte[] cert = signer.Export(X509ContentType.Cert);
+        var manifestUrl = new Uri("https://updates.example.test/manifest.json");
+        var setupUrl = new Uri("https://updates.example.test/setup.exe");
+        byte[] setup = "signed setup bytes"u8.ToArray();
+        byte[] envelope = Offer(signer, "1.0.7", setupUrl.AbsoluteUri,
+            Convert.ToHexString(SHA256.HashData(setup)), setup.Length, Now.AddDays(2).UtcTicks);
+        var policy = new UpdatePolicy(true, manifestUrl, cert, SHA256.HashData(cert));
+        string root = Path.Combine(Path.GetTempPath(), "PeerSync-updates-" + Guid.NewGuid().ToString("N"));
+        try
+        {
+            var handler = new FixedResponses(manifestUrl, envelope, setupUrl, setup)
+                { Stall = manifest ? manifestUrl : setupUrl };
+            using var client = new HttpClient(handler);
+            var limit = TimeSpan.FromMilliseconds(250);
+            if (overall) client.Timeout = limit;
+            string updatesRoot = overall ? root + Path.DirectorySeparatorChar : root;
+            var downloader = new UpdateDownloader(client, updatesRoot, new Version(1, 0, 6), new FixedClock(Now),
+                readTimeout: overall ? TimeSpan.FromMinutes(1) : limit);
+            using var stop = CancellationTokenSource.CreateLinkedTokenSource(TestContext.Current.CancellationToken);
+            stop.CancelAfter(TimeSpan.FromSeconds(10));
+            await Should.ThrowAsync<TimeoutException>(() => downloader.CheckOnceAsync(policy, stop.Token));
+            Directory.GetDirectories(root).ShouldBeEmpty();
+            // Only the injected stall uses a sub-second deadline. Let the
+            // successful retry flush its files under the normal timeout.
+            using var retry = new HttpClient(new FixedResponses(manifestUrl, envelope, setupUrl, setup));
+            var next = new UpdateDownloader(retry, root, new Version(1, 0, 6), new FixedClock(Now));
+            (await next.CheckOnceAsync(policy, stop.Token)).ShouldBeTrue();
+        }
+        finally { DeleteOwnedFixture(root); }
+    }
+
     [Fact]
     public async Task DownloaderRejectsModifiedSetupAndLeavesNoReadySlot()
     {
@@ -311,10 +350,21 @@ public sealed class UpdateManifestVerifierTests
         public override DateTimeOffset GetUtcNow() => now;
     }
 
+    private sealed class StalledStream : MemoryStream
+    {
+        public override bool CanSeek => false;
+        public override async ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken cancellationToken = default)
+        {
+            await Task.Delay(Timeout.Infinite, cancellationToken);
+            return 0;
+        }
+    }
+
     private sealed class FixedResponses(Uri manifestUrl, byte[] manifest, Uri setupUrl, byte[] setup) : HttpMessageHandler
     {
         private int calls;
         internal int Calls => Volatile.Read(ref calls);
+        internal Uri? Stall { get; init; }
 
         protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
         {
@@ -322,7 +372,8 @@ public sealed class UpdateManifestVerifierTests
             byte[] bytes = request.RequestUri == manifestUrl ? manifest
                 : request.RequestUri == setupUrl ? setup : throw new IOException("Unexpected update URL.");
             return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK)
-            { Content = new ByteArrayContent(bytes), RequestMessage = request });
+            { Content = request.RequestUri == Stall ? new StreamContent(new StalledStream()) : new ByteArrayContent(bytes),
+                RequestMessage = request });
         }
     }
 
